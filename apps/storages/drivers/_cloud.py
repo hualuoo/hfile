@@ -180,7 +180,7 @@ def retry_after(response: httpx.Response, *, default: float = 1.0, longest: floa
         else:
             try:
                 moment = email.utils.parsedate_to_datetime(value)
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: an offset of many digits
                 moment = None
             if moment is not None:
                 if moment.tzinfo is None:

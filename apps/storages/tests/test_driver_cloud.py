@@ -77,6 +77,8 @@ class SmallHelperTests(unittest.TestCase):
         self.assertEqual(_cloud.retry_after(answer("²")), 1.0)
         soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2))
         self.assertLessEqual(_cloud.retry_after(answer(soon.strftime("%a, %d %b %Y %H:%M:%S GMT"))), 2.0)
+        # An offset of many digits: email.utils raises OverflowError, which made a throttled answer a 500.
+        self.assertEqual(_cloud.retry_after(answer("Tue, 02 Jan 2024 03:04:05 +99999999999999999999")), 1.0)
 
     def test_range_header(self):
         self.assertIsNone(_cloud.range_header(0, None, 100))

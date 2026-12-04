@@ -6,11 +6,18 @@ Paths
     backend knows files and folders by id only: a path is found by listing each folder from the account's
     root (root_id). Folder ids are cached for `folder_ttl` seconds, and a listing forgets the cached folders
     below it that are gone or are another folder now; a folder moved or renamed in the backend's own apps
-    can still be reached through its old path until one of these happens. Our own renames, moves and
+    can still be read through its old path until one of these happens. Our own renames, moves and
     deletes drop the cached ids at and below the old path at once, and an id the backend no longer knows
     (_fetch raises StaleFolder) is dropped and looked up again. Files are found in the listing of their
     folder, which is cached for `listing_ttl` seconds from when the backend gave it; list() itself always
     asks the backend.
+
+    Changes (write, mkdir, delete, rename, move, copy) find their paths only through listings the backend
+    gave at most `verify_ttl` seconds ago, from the base folder down (verify=True): the folders on the way
+    whose listings are older are listed again first. So a change doesn't land in, or take from, a folder
+    moved away in the backend's own apps (out of the base path, say) through its old path. That costs a
+    listing (a call a page) per folder level, at most once in verify_ttl seconds: a batch of changes in
+    one folder pays it once. The base folder itself is looked up again after folder_ttl, as before.
 
     Our own changes update the cached listings in place: a delete takes the node out, a move takes it out
     of one listing and into the other, a rename renames it, and a new folder or an upload the backend
@@ -138,6 +145,7 @@ class IdDriver(StorageDriver):
     listing_ttl: ClassVar[float] = 30.0  # seconds a folder listing serves lookups, from its fetch
     guard_ttl: ClassVar[float] = 5.0  # seconds it can also tell that a name is free (_guard)
     folder_ttl: ClassVar[float] = 300.0  # seconds a folder id is trusted without listing its parent
+    verify_ttl: ClassVar[float] = 10.0  # seconds a listing is trusted to find the path of a change (verify)
     service: ClassVar[Any] = ""  # the backend's name in messages, e.g. gettext_lazy("115")
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
@@ -303,15 +311,17 @@ class IdDriver(StorageDriver):
         self._folders.put("/", folder_id)
         return folder_id
 
-    def _folder_id(self, path: str) -> str:
-        """The id of the folder at storage path `path`. NotFound, NotADirectory."""
+    def _folder_id(self, path: str, *, verify: bool = False) -> str:
+        """The id of the folder at storage path `path`. NotFound, NotADirectory. `verify` (before a change): not the
+        cached id but the one in its folder's listing, which the backend gave at most verify_ttl seconds ago
+        (_node), so that a folder moved away since its id was cached isn't found at its old path."""
         if path == paths.ROOT:
             return self._root_id()
-        cached = self._folders.get(path)
+        cached = None if verify else self._folders.get(path)
         if cached is not None:
             return cached
         changes = self._change_count()
-        node = self._node(path)
+        node = self._node(path, verify=verify)
         if not node.is_dir:
             raise NotADirectory()
         with self._changes_lock:
@@ -319,7 +329,8 @@ class IdDriver(StorageDriver):
                 self._folders.put(path, node.id)
         return node.id
 
-    def _listing(self, path: str, *, fresh: bool = False, folder_id: str | None = None) -> tuple[Listing, bool]:
+    def _listing(self, path: str, *, fresh: bool = False, folder_id: str | None = None,
+                 verify: bool = False) -> tuple[Listing, bool]:
         """The listing of the folder at `path`, and whether it came from the cache.
 
         `folder_id`: the folder's id, when the caller has just found it to put something in it. It is
@@ -327,9 +338,11 @@ class IdDriver(StorageDriver):
         folder yet, when a request of ours made it and the backend's answer hasn't come back (the listing
         is updated then, _edit). That listing is cached only when the path is known to lead to the id, as
         when _folder_id gives it from the cache.
+        `verify`: one from the cache only when the backend gave it at most verify_ttl seconds ago, and the
+        folder's id looked up the same way (_folder_id).
         """
         if not fresh:
-            cached = self._cached(path, self.listing_ttl)
+            cached = self._cached(path, self.verify_ttl if verify else self.listing_ttl)
             if cached is not None:
                 return cached, True
         known = folder_id
@@ -338,7 +351,7 @@ class IdDriver(StorageDriver):
             if known is not None and not attempt:
                 folder_id, trusted = known, self._folders.get(path) == known
             else:
-                folder_id, trusted = self._folder_id(path), True
+                folder_id, trusted = self._folder_id(path, verify=verify), True
             try:
                 nodes = self._fetch(folder_id)
             except StaleFolder:
@@ -376,11 +389,11 @@ class IdDriver(StorageDriver):
             return listing, False
         raise AssertionError("unreachable")
 
-    def _node(self, path: str) -> Node:
-        """The file or folder at `path` (not the root). NotFound."""
+    def _node(self, path: str, *, verify: bool = False) -> Node:
+        """The file or folder at `path` (not the root). NotFound. `verify`: as _listing's."""
         parent, name = paths.split(path)
         try:
-            listing, cached = self._listing(parent)
+            listing, cached = self._listing(parent, verify=verify)
         except NotADirectory:
             raise NotFound() from None
         # A miss in a cached listing (at most listing_ttl old) is believed: asking the backend again for
@@ -391,9 +404,10 @@ class IdDriver(StorageDriver):
         return node
 
     def _ensure_folder(self, path: str) -> str:
-        """The id of the folder at `path`, created with the missing ones above it."""
+        """The id of the folder at `path`, created with the missing ones above it; looked up as before a change
+        (verify)."""
         try:
-            return self._folder_id(path)
+            return self._folder_id(path, verify=True)
         except NotFound:
             if path == paths.ROOT:
                 raise
@@ -540,9 +554,9 @@ class IdDriver(StorageDriver):
     def delete(self, path: str) -> None:
         if path == paths.ROOT:
             raise DriverError(gettext("The storage source's root folder can't be deleted."))
-        node = self._node(path)
+        node = self._node(path, verify=True)
         parent = paths.parent(path)
-        parent_id = self._folder_id(parent)
+        parent_id = self._folder_id(parent, verify=True)
         with self._changing(path):
             self._delete_node(node, parent_id)
         self._edit(parent, parent_id, gone=[node])  # a folder: with what is cached below it
@@ -550,11 +564,11 @@ class IdDriver(StorageDriver):
     def rename(self, path: str, new_name: str) -> None:
         if path == paths.ROOT:
             raise DriverError(gettext("The storage source's root folder can't be renamed."))
-        node = self._node(path)
+        node = self._node(path, verify=True)
         if new_name == node.name:
             return
         parent = paths.parent(path)
-        parent_id = self._folder_id(parent)
+        parent_id = self._folder_id(parent, verify=True)
         with self._names.hold((parent_id, new_name)):
             other = self._guard(parent, parent_id).by_name.get(new_name)
             if other is not None and other.id != node.id:
@@ -569,7 +583,7 @@ class IdDriver(StorageDriver):
             raise DriverError(gettext("The storage source's root folder can't be copied.") if copy else gettext("The storage source's root folder can't be moved."))
         if paths.is_inside(folder, path):
             raise DriverError(gettext("A folder can't be copied into itself.") if copy else gettext("A folder can't be moved into itself."))
-        return self._node(path), self._folder_id(folder)
+        return self._node(path, verify=True), self._folder_id(folder, verify=True)
 
     def move(self, path: str, folder: str) -> None:
         if path != paths.ROOT and paths.parent(path) == folder:
@@ -577,7 +591,7 @@ class IdDriver(StorageDriver):
             return  # already there
         node, folder_id = self._target(path, folder, copy=False)
         source = paths.parent(path)
-        source_id = self._folder_id(source)
+        source_id = self._folder_id(source, verify=True)
         with self._names.hold((folder_id, node.name)):
             self._check_free(folder, folder_id, node.name)
             with self._changing(path, paths.join(folder, node.name)):

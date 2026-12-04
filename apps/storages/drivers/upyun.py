@@ -4,14 +4,18 @@ Paths
     "/" of the storage source is the base path inside the service: with base path "/data", "/a/b.txt" is
     "/<service>/data/a/b.txt" on the API. UpYun has real folders (made with "folder: true", deleted only when empty).
     Every name is percent-encoded in the URL, so no name reaches outside the base path. Listings are paged with
-    x-list-iter and x-list-limit (JSON answers, the last page's iter is "g2gCZAAEbmV4dGQAA2VvZg").
+    x-list-iter and x-list-limit (JSON answers, the last page's iter is "g2gCZAAEbmV4dGQAA2VvZg"), at most `max_pages`
+    pages; an iter given before, or a page of nothing new, is an error (_cloud.Pages).
 
 Requests
     Requests carry a Date header and "Authorization: UPYUN <operator>:<signature>", the signature being
     base64(HMAC-SHA1(MD5(password), "METHOD&URI&Date")) with URI the encoded path; UpYun accepts it for 30 minutes, and
     a "date offset" answer corrects our clock. Transient failures (connection errors, 5xx, 429) are retried when the
     body can be sent again. UpYun limits how often synchronous deletes may come, so a DELETE it refuses with 429 waits
-    seconds, longer each time (`delete_waits`): deleting a big folder takes a DELETE per file.
+    seconds, longer each time (`delete_waits`): deleting a big folder takes a DELETE per file. A request, its tries and
+    waits included, has http.CALL_SECONDS, and its answer is read up to http.ANSWER_BYTES (http.fetch()); not an
+    upload's bytes, nor UpYun's copies and moves on its side and the end of a resumable upload, which take as long as
+    they do. Downloads stream.
 
 Params
     The service name, the operator and its password, the base path, the download domain and the token key.
@@ -55,6 +59,7 @@ import httpx
 from django.utils.translation import gettext as _, gettext_lazy
 
 from . import http, paths
+from ._cloud import MAX_PAGES, Pages, as_int, parse_json
 from .base import (
     AlreadyExists,
     AuthError,
@@ -79,13 +84,13 @@ from .s3 import (
     content_type_of,
     guarded,
     parse_origin,
-    read_limited,
     run_parallel,
     slice_stream,
 )
 
 END_MARK = "g2gCZAAEbmV4dGQAA2VvZg"  # x-list-iter of the last page
-MAX_JSON = 32 * MiB
+SERVICE = gettext_lazy("UpYun")
+MAX_SKEW_SECONDS = 24 * 3600  # our clock is set by an answer's Date that far off at most (_send), as on S3
 
 
 # --- signatures -----------------------------------------------------------------------------------
@@ -111,9 +116,9 @@ def anti_leech_token(key: str, expires_at: int, uri: str) -> str:
 
 def upyun_error(status: int, code: Any = None, message: str = "") -> DriverError:
     """The DriverError for an UpYun error answer; `status` and `code` are kept on it."""
-    # ASCII digits only: isdigit() takes "²", which int() refuses (STOR-17).
-    digits = isinstance(code, str) and code.isascii() and code.isdigit()
-    code = int(code) if isinstance(code, int) or digits else 0
+    # ASCII digits only, at most 19 (as_int): isdigit() takes "²", which int() refuses (STOR-17), and int() refuses
+    # more than 4300 of them.
+    code = as_int(code) or 0
     text = message.strip()[:200]
     detail = _(" (%(code)s %(message)s)") % {"code": code, "message": text} if code else (_(" (%(message)s)") % {"message": text} if text else "")
     if status == 404:
@@ -148,15 +153,8 @@ def upyun_error(status: int, code: Any = None, message: str = "") -> DriverError
 
 # --- small helpers --------------------------------------------------------------------------------
 
-def _int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _unix_time(value: Any) -> datetime.datetime | None:
-    seconds = _int(value)
+    seconds = as_int(value)
     if seconds is None:
         return None
     try:
@@ -211,6 +209,7 @@ class UpYunDriver(StorageDriver):
     # deletes may come (its REST API docs, without the numbers), and a folder delete sends one per file.
     delete_waits: ClassVar[tuple[float, ...]] = (1.0, 2.0, 4.0, 8.0, 16.0)
     page_size: ClassVar[int] = 1000  # x-list-limit, at most 10000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: a million entries
     single_put_limit: ClassVar[int] = 64 * MiB
     min_part_size: ClassVar[int] = 8 * MiB
     max_part_size: ClassVar[int] = 50 * MiB
@@ -262,9 +261,11 @@ class UpYunDriver(StorageDriver):
     # -- requests
 
     def _send(self, method: str, uri: str, *, headers: Mapping[str, str] | None = None,
-              body: bytes | UploadBody = b"", expect: Sequence[int] = (200,)) -> httpx.Response:
-        """A signed request; the streaming response when its status is expected, else the
-        mapped DriverError."""
+              body: bytes | UploadBody = b"", expect: Sequence[int] = (200,), stream: bool = False,
+              ends: float | None = None) -> httpx.Response:
+        """A signed request; the response when its status is expected, else the mapped DriverError. The
+        response is read whole (http.fetch()), its tries by `ends` (a time.monotonic(); None: no deadline); with
+        `stream`, it is left unread for the caller."""
         url = self.api_url + uri
         skew_fixed = False
         attempt = 0
@@ -284,20 +285,29 @@ class UpYunDriver(StorageDriver):
                     sent["Content-Length"] = str(len(body))
             try:
                 request = self._http.build_request(method, url, headers=sent, content=content)
-                response = self._http.send(request, stream=True)
+                if stream:
+                    response = self._http.send(request, stream=True)
+                else:
+                    response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.TransportError as exc:
                 self.log.warning("UpYun %s %s: %s (try %d)", method, uri, type(exc).__name__, attempt)
                 if attempt < self.attempts and self._rewind(body):
                     self._pause(attempt)
                     continue
                 raise BackendError(_("Connecting to UpYun failed (%(error)s): %(detail)s") % {"error": type(exc).__name__, "detail": str(exc)[:200] or _("no response")}) from exc
+            except httpx.HTTPError as exc:  # its answer couldn't be read (a broken compression)
+                raise BackendError(_("Reading UpYun's answer failed (%(error)s).") % {"error": type(exc).__name__}) from exc
             self.log.debug("UpYun %s %s -> %s", method, uri, response.status_code)
             if response.status_code in expect:
                 return response
-            error = self._error(response, method)
+            error = self._error(response)
             if response.status_code in (401, 403) and not skew_fixed:
                 # A date offset error (HEAD answers carry no code: compare with the server's Date).
                 server = _http_date(response.headers.get("date"))
+                if server is not None and abs(server - time.time()) > MAX_SKEW_SECONDS:
+                    # Not the time (a proxy's Date, say): set by one in the year 9999, our clock soon was in the year
+                    # 10000, which no request could be dated with (formatdate: ValueError) to set it back.
+                    server = None
                 skewed = server is not None and abs(server - time.time() - self.clock_offset) > 600
                 if (error.code == 40100002 or skewed) and server is not None and self._rewind(body):  # type: ignore[attr-defined]
                     self.clock_offset = server - time.time()
@@ -316,15 +326,13 @@ class UpYunDriver(StorageDriver):
                 continue
             raise error
 
-    def _request(self, method: str, uri: str, **kwargs: Any) -> Reply:
-        """A signed request whose answer is read whole."""
-        response = self._send(method, uri, **kwargs)
-        try:
-            return Reply(response.status_code, response.headers, read_limited(response, MAX_JSON))
-        except httpx.HTTPError as exc:
-            raise BackendError(_("Reading UpYun's answer failed (%(error)s).") % {"error": type(exc).__name__}) from exc
-        finally:
-            response.close()
+    def _request(self, method: str, uri: str, *, takes_long: bool = False, **kwargs: Any) -> Reply:
+        """A signed request whose answer is read whole, its tries and waits by one deadline, http.CALL_SECONDS: not an
+        upload (an UploadBody), whose bytes take as long as they do, nor a request that `takes_long`, a copy or move
+        UpYun makes on its side or the end of a resumable upload."""
+        ends = None if takes_long or isinstance(kwargs.get("body"), UploadBody) else time.monotonic() + http.CALL_SECONDS
+        response = self._send(method, uri, ends=ends, **kwargs)
+        return Reply(response.status_code, response.headers, response.content)
 
     @staticmethod
     def _rewind(body: bytes | UploadBody) -> bool:
@@ -334,18 +342,10 @@ class UpYunDriver(StorageDriver):
     def _pause(attempt: int) -> None:
         time.sleep(0.2 * 2 ** (attempt - 1) * random.uniform(0.5, 1.5))
 
-    def _error(self, response: httpx.Response, method: str) -> DriverError:
+    def _error(self, response: httpx.Response) -> DriverError:
         code, message = None, ""
-        try:
-            raw = b"" if method == "HEAD" else read_limited(response, 64 * 1024)
-        except (httpx.HTTPError, BackendError):
-            raw = b""
-        finally:
-            http.drain(response)  # a HEAD's, not read above
-        try:
-            answer = json.loads(raw) if raw else None
-        except ValueError:
-            answer = None
+        raw = http.read_error(response).content  # the first 64 KiB, in seconds; closes it
+        answer = parse_json(raw) if raw else None
         if isinstance(answer, dict):
             code, message = answer.get("code"), str(answer.get("msg") or "")
         error = upyun_error(response.status_code, code, message)
@@ -389,6 +389,7 @@ class UpYunDriver(StorageDriver):
         """The entries of a folder, every page; [] for a base folder that doesn't exist yet."""
         items: list[dict[str, Any]] = []
         mark = None
+        pages = Pages(SERVICE, self.max_pages)
         while True:
             headers = {"Accept": "application/json", "x-list-limit": str(self.page_size)}
             if mark:
@@ -400,7 +401,7 @@ class UpYunDriver(StorageDriver):
                     return []
                 raise
             try:
-                answer = json.loads(response.content)
+                answer = parse_json(response.content)  # None for what isn't JSON, or nests too deep
                 files = answer.get("files") or []
                 for item in files:
                     name = str(item["name"])
@@ -408,15 +409,17 @@ class UpYunDriver(StorageDriver):
                         continue
                     is_dir = item.get("type") == "folder"
                     modified = item.get("last_modified")
-                    items.append({"name": name, "is_dir": is_dir, "size": None if is_dir else int(item["length"]),
+                    items.append({"name": name, "is_dir": is_dir, "size": None if is_dir else as_int(item["length"]),
                                   "modified": _unix_time(modified)})
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (KeyError, TypeError, AttributeError) as exc:
                 raise BackendError(_("UpYun's file list couldn't be understood.")) from exc
             next_mark = answer.get("iter") or response.headers.get("x-upyun-list-iter")
             if not files or not next_mark or next_mark == END_MARK:
                 return items
-            if next_mark == mark:
-                raise BackendError(_("UpYun's file list pages are wrong."))
+            if not isinstance(next_mark, str) or not (next_mark.isascii() and next_mark.isprintable()):
+                raise BackendError(_("UpYun's file list couldn't be understood."))  # it goes in the next request's header
+            # The next page, unless UpYun would go round without end: an iter it gave before, a page of nothing new.
+            pages.next_page(next_mark, [item.get("name") for item in files if isinstance(item, dict)])
             mark = next_mark
 
     def list(self, path: str) -> list[Entry]:
@@ -437,22 +440,22 @@ class UpYunDriver(StorageDriver):
             raise NotFound()
         if info.get("x-upyun-file-type") == "folder":
             return Entry(paths.name(path), path, True, None, _unix_time(info.get("x-upyun-file-date")))
-        return Entry(paths.name(path), path, False, _int(info.get("x-upyun-file-size")),
+        return Entry(paths.name(path), path, False, as_int(info.get("x-upyun-file-size")),
                      _unix_time(info.get("x-upyun-file-date")))
 
     def open(self, path: str, offset: int = 0, length: int | None = None) -> ReadStream:
         info = self._head(path)
         if info is None or info.get("x-upyun-file-type") == "folder" or path == "/":
             raise NotFound()
-        total = _int(info.get("x-upyun-file-size"))
+        total = as_int(info.get("x-upyun-file-size"))
         if length == 0:
             return ReadStream(iter(()), size=0, total=total, offset=offset)
         headers = {"Accept-Encoding": "identity"}
         if offset or length is not None:
             headers["Range"] = f"bytes={offset}-{'' if length is None else offset + length - 1}"
-        response = self._send("GET", self._uri(path), headers=headers, expect=(200, 206))
+        response = self._send("GET", self._uri(path), headers=headers, expect=(200, 206), stream=True)
         chunks: Iterator[bytes] = response.iter_raw(CHUNK)
-        size = _int(response.headers.get("content-length"))
+        size = as_int(response.headers.get("content-length"))
         if response.status_code == 206:
             range_ = response.headers.get("content-range", "")
             if not range_.startswith(f"bytes {offset}-"):
@@ -544,7 +547,7 @@ class UpYunDriver(StorageDriver):
             count = min(part_size, size - first)
             self._request("PUT", uri, expect=(204, 200), body=UploadBody(data, count), headers={
                 "X-Upyun-Multi-Stage": "upload", "X-Upyun-Multi-Uuid": upload, "X-Upyun-Part-Id": str(number)})
-        self._request("PUT", uri, expect=(204, 201, 200),
+        self._request("PUT", uri, expect=(204, 201, 200), takes_long=True,  # UpYun puts the parts together
                       headers={"X-Upyun-Multi-Stage": "complete", "X-Upyun-Multi-Uuid": upload})
 
     def mkdir(self, path: str) -> None:
@@ -583,7 +586,7 @@ class UpYunDriver(StorageDriver):
 
     def _transfer_file(self, source: str, target: str, move: bool) -> None:
         header = "X-Upyun-Move-Source" if move else "X-Upyun-Copy-Source"
-        self._request("PUT", self._uri(target), headers={header: self._uri(source)})
+        self._request("PUT", self._uri(target), headers={header: self._uri(source)}, takes_long=True)  # a big file's copy
 
     def _transfer_folder(self, source: str, target: str, move: bool) -> None:
         """Each folder made at the target and its files moved or copied there, from a stack of folders (as

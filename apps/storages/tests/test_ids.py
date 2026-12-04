@@ -10,7 +10,9 @@ import datetime
 import io
 import itertools
 import threading
+import time
 import unittest
+from unittest import mock
 
 from apps.storages.drivers import _ids
 from apps.storages.drivers._ids import IdDriver, Node, StaleFolder
@@ -191,6 +193,19 @@ class ReadOnlyContractTests(ReadOnlyContract, unittest.TestCase):
         return ReadOnlyMemoryDriver({}, backend)
 
 
+class Clock:
+    """_ids's `time` with a monotonic clock that moves only when a test moves it."""
+
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class IdDriverTests(unittest.TestCase):
     def setUp(self):
         self.backend = MemoryBackend("keep")
@@ -261,6 +276,74 @@ class IdDriverTests(unittest.TestCase):
         self.backend.add(new_d, "e")
         self.d.listing_ttl = -1  # ...once the listing that didn't have it is too old to believe its miss (-1: above)
         self.assertEqual(self.d.list("/d"), [self.d.stat("/d/e")])
+
+    def test_changes_dont_reach_a_folder_moved_away(self):
+        """After an external move within the storage, writes resolve the original path again."""
+        b = self.backend
+        public = b.add("0", "public")
+        archive = b.add(public, "archive")
+        share = b.add(public, "share")
+        for name in ("a.txt", "b.txt", "c.txt"):
+            b.add(share, name, data=name.encode())
+        sub = b.add(share, "sub")
+        d = MemoryDriver({"base_path": "/public"}, b)
+        d.mkdir("/dst")
+        self.assertEqual(sorted(e.name for e in d.list("/share")), ["a.txt", "b.txt", "c.txt", "sub"])
+        b.items[share]["parent"] = archive
+        clock = Clock()
+        with mock.patch.object(_ids, "time", clock):
+            clock.now += d.verify_ttl + 1  # still well within listing_ttl and folder_ttl
+            changes = {
+                "delete": lambda: d.delete("/share/a.txt"),
+                "rename": lambda: d.rename("/share/b.txt", "x.txt"),
+                "move out": lambda: d.move("/share/c.txt", "/dst"),
+                "copy out": lambda: d.copy("/share/sub", "/dst"),
+                "move in": lambda: d.move("/dst", "/share/sub"),
+                "copy in": lambda: d.copy("/dst", "/share"),
+            }
+            for change, call in changes.items():
+                with self.subTest(change):
+                    with self.assertRaises(NotFound):
+                        call()
+            d.write("/share/sub/new.txt", io.BytesIO(b"n"), 1)  # a new /share/sub, in the base path
+            d.mkdir("/share/sub/new")
+        self.assertEqual(self.names(share), ["a.txt", "b.txt", "c.txt", "sub"])  # where it is now: untouched
+        self.assertEqual(self.names(sub), [])
+        self.assertEqual(self.names(public), ["archive", "dst", "share"])
+        self.assertEqual(self.names(self.d_id(public, "share", "sub")), ["new", "new.txt"])
+        self.assertEqual(self.names(self.d_id(public, "dst")), [])
+
+    def test_a_batch_of_changes_lists_the_folders_above_once(self):
+        """What that costs: the folders above a change are listed again when their listings are older than
+        verify_ttl, once for a batch of changes in one folder; reads don't."""
+        b = self.backend
+        c = b.add(b.add(b.add("0", "a"), "b"), "c")
+        for n in range(6):
+            b.add(c, f"{n}.txt", data=b"x")
+        self.assertEqual(len(self.d.list("/a/b/c")), 6)
+        clock = Clock()
+        with mock.patch.object(_ids, "time", clock):
+            clock.now += self.d.verify_ttl + 1
+            calls = len(b.calls)
+            for n in range(3):
+                self.d.stat(f"/a/b/c/{n}.txt")
+                self.assertEqual(self.d.open(f"/a/b/c/{n}.txt").read(), b"x")
+            self.assertEqual(b.calls[calls:].count("list"), 0)  # reads trust listings up to listing_ttl old
+            for n in range(3):
+                self.d.delete(f"/a/b/c/{n}.txt")
+            self.d.rename("/a/b/c/3.txt", "r.txt")
+            self.d.move("/a/b/c/4.txt", "/a/b")
+            self.d.write("/a/b/c/w.txt", io.BytesIO(b"w"), 1)
+        self.assertEqual(b.calls[calls:].count("list"), 4)  # /, /a, /a/b and /a/b/c, once each
+        self.assertEqual(self.names(c), ["5.txt", "r.txt", "w.txt"])
+
+    def d_id(self, *names):
+        """The id of a folder by the names on its way from the folder id names[0]."""
+        folder_id = names[0]
+        for name in names[1:]:
+            folder_id = next(child for child in self.backend.children(folder_id)
+                             if self.backend.items[child]["name"] == name)
+        return folder_id
 
     def test_a_missing_base_path(self):
         d = MemoryDriver({"base_path": "/nope"}, self.backend)

@@ -13,7 +13,8 @@ Paths
     regard to case. Items shared from other drives (remoteItem) are left out: they aren't below the
     base path.
 
-    list: children, $top=1000, following @odata.nextLink (only when it stays on the Graph host).
+    list: children, $top=1000, following @odata.nextLink (only when it stays on the Graph host), at
+    most `max_pages` pages; a link given before, or a page of nothing new, is an error (_cloud.Pages).
 
 Login
     The admin registers an app in the Azure portal (21Vianet: portal.azure.cn) with the site's OAuth
@@ -31,14 +32,16 @@ Params
 
 Requests
     Graph throttles busy apps (429 with Retry-After): short waits are retried, longer ones give
-    BackendError; so are download links'.
+    BackendError; so are download links'. A call has http.CALL_SECONDS in all, its tries and waits
+    included, and its answer is read up to http.ANSWER_BYTES (http.fetch()); an upload's bytes take
+    as long as they do, and downloads stream.
 
 Changes
     mkdir with conflictBehavior fail; rename and move with PATCH, after checking that the target
     name is free (Graph documents no conflictBehavior for PATCH); copy is asynchronous in Graph: its
-    monitor URL is polled for up to `copy_timeout` seconds (Graph finishes it later if that runs
-    out); its default conflict behaviour is fail (OneDrive personal takes no other). delete moves
-    the item to the drive's recycle bin.
+    monitor URL is polled for up to `copy_timeout` seconds, a minute (Graph finishes it later if that
+    runs out, and the error says to refresh later); its default conflict behaviour is fail (OneDrive
+    personal takes no other). delete moves the item to the drive's recycle bin.
 
 Downloads
     open: the item's @microsoft.graph.downloadUrl (pre-authenticated, so fetched without our token)
@@ -85,6 +88,8 @@ from django.utils.translation import gettext as _, gettext_lazy, ngettext, pgett
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     as_int,
     json_or_none,
@@ -152,6 +157,30 @@ def _query(pairs: Mapping[str, str]) -> str:
 
 def _with_query(url: str, pairs: Mapping[str, str]) -> str:
     return url + ("&" if "?" in url else "?") + _query(pairs) if pairs else url
+
+
+def _lifetime(answer: Mapping[str, Any]) -> float:
+    """The seconds the access token of a token endpoint's answer lasts: its expires_in, or an hour when it doesn't
+    say, or says what no token lasts (more than a day; a number of 400 digits was an OverflowError in float())."""
+    seconds = as_int(answer.get("expires_in"))
+    return float(seconds) if seconds is not None and 0 < seconds <= 86400 else 3600.0
+
+
+def _values(answer: Mapping[str, Any], service: str) -> list[Any]:
+    """The "value" of a Graph collection: a list, none when it isn't there; BackendError when it is something else
+    (iterating a number was a TypeError)."""
+    values = answer.get("value")
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise BackendError(_("%(service)s returned content that couldn't be understood.") % {"service": service})
+    return values
+
+
+def _usable_user(user: str) -> bool:
+    """Whether an app's own access can name `user`: an email address (user principal name) or object ID, without
+    spaces, / ? or #, and not only dots, which httpx takes for path segments (/users/../drive is /drive)."""
+    return bool(_USER_RE.fullmatch(user)) and bool(user.strip("."))
 
 
 def _given_link(item: Mapping[str, Any]) -> str | None:
@@ -312,8 +341,11 @@ class _GraphDriver(StorageDriver):
     small_upload_limit: ClassVar[int] = 4 * 1024 * 1024
     #: Bytes per upload session request: a multiple of 320 KiB, at most 60 MiB.
     upload_chunk: ClassVar[int] = 32 * 320 * 1024
-    #: Seconds copy() waits for Graph's asynchronous copy, and the first pause between polls.
-    copy_timeout: ClassVar[float] = 300.0
+    #: Pages of a folder's listing asked for at most: a million items at 1000 a page.
+    max_pages: ClassVar[int] = MAX_PAGES
+    #: Seconds copy() waits for Graph's asynchronous copy, and the first pause between polls. A request of the site's
+    #: holds a thread while it waits, and Graph goes on with the copy anyway: a minute, as other backends' waits.
+    copy_timeout: ClassVar[float] = 60.0
     copy_poll: ClassVar[float] = 0.2
     #: Seconds before the first retry of a failed upload chunk (doubling each time).
     retry_delay: ClassVar[float] = 0.5
@@ -398,7 +430,8 @@ class _GraphDriver(StorageDriver):
         form = {"client_id": client_id, "client_secret": secret, "scope": SCOPE, **fields}
         url = f"{cls.login_root}/{cls._tenant(config)}/oauth2/v2.0/token"
         try:
-            response = client.post(url, data=form, headers={"Accept": "application/json"})
+            response = http.fetch(client, client.build_request("POST", url, data=form, headers={"Accept": "application/json"}),
+                                  service=_("the Microsoft login service"))
         except httpx.HTTPError as error:
             raise transport_error(error, _("the Microsoft login service")) from error
         answer = json_or_none(response)
@@ -428,7 +461,7 @@ class _GraphDriver(StorageDriver):
         new_token = answer.get("refresh_token")
         if isinstance(new_token, str) and new_token and new_token != refresh_token:
             self.update_config({"refresh_token": new_token})
-        return answer["access_token"], float(as_int(answer.get("expires_in")) or 3600)
+        return answer["access_token"], _lifetime(answer)
 
     # -- requests
 
@@ -441,22 +474,23 @@ class _GraphDriver(StorageDriver):
         """A Graph call with our token; once more after a 401 (new token) or a short 429/503.
         Redirects aren't followed, and are errors unless `redirect_ok` (/content's). stream=True: the
         body of an answer below 400 is left unread (the caller closes it); an error's is read (http.read_error()),
-        for the message."""
+        for the message. Else the answer is read whole (http.fetch()), all the tries and waits by one deadline,
+        CALL_SECONDS from the start; none for an upload (`content`), which takes as long as its bytes do."""
         if origin(url) != origin(self.graph_root):
             raise BackendError(_("%(service)s gave an address that isn't on Graph.") % {"service": self.service})
+        ends = None if content is not None else time.monotonic() + http.CALL_SECONDS
         for attempt in range(3):
             token = self._tokens.get()
             all_headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
             all_headers.update(headers or {})
             try:
+                request = self._http.build_request(method, url, json=json, content=content, headers=all_headers)
                 if stream:
-                    response = self._http.send(self._http.build_request(method, url, json=json, content=content,
-                                                                        headers=all_headers),
-                                               stream=True, follow_redirects=False)
+                    response = self._http.send(request, stream=True, follow_redirects=False)
                     if response.status_code >= 400:
                         response = http.read_error(response)
                 else:
-                    response = self._http.request(method, url, json=json, content=content, headers=all_headers)
+                    response = http.fetch(self._http, request, service=self.service, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, self.service) from error
             if response.status_code == 401 and attempt == 0:
@@ -464,7 +498,7 @@ class _GraphDriver(StorageDriver):
                 continue
             if response.status_code in (429, 503) and attempt < 2:
                 wait = retry_after(response)
-                if wait is not None:
+                if wait is not None and (ends is None or time.monotonic() + wait < ends):
                     self.log.info("%s throttled, waiting %.1f s", self.service, wait)
                     time.sleep(wait)
                     continue
@@ -592,14 +626,12 @@ class _GraphDriver(StorageDriver):
                                       {"$top": "1000", "$select": SELECT})
         entries: list[Entry] = []
         listed_any = False
-        seen: set[str] = set()
+        pages = Pages(self.service, self.max_pages)
         try:
             while url:
-                if url in seen:
-                    raise BackendError(_("%(service)s repeated a page address.") % {"service": self.service})
-                seen.add(url)
                 answer = self._json("GET", url)
-                for item in answer.get("value") or []:
+                values = _values(answer, self.service)
+                for item in values:
                     listed_any = True
                     name = item.get("name") if isinstance(item, dict) else None
                     if not usable_name(name):
@@ -613,6 +645,8 @@ class _GraphDriver(StorageDriver):
                     entries.append(self._entry(item, paths.join(path, name)))
                 next_link = answer.get("@odata.nextLink")
                 url = next_link if isinstance(next_link, str) and next_link else None
+                if url:  # unless Graph would go round without end: a link it gave before, a page of nothing new
+                    pages.next_page(url, [item.get("id") for item in values if isinstance(item, dict)])
         except (NotFound, DriverError) as error:
             if isinstance(error, (AuthError, BackendError)):
                 raise
@@ -769,15 +803,15 @@ class _GraphDriver(StorageDriver):
 
     def _cancel_session(self, upload_url: str) -> None:
         try:
-            self._http.delete(upload_url)
-        except httpx.HTTPError:
+            http.fetch(self._http, self._http.build_request("DELETE", upload_url), service=self.service)
+        except (httpx.HTTPError, BackendError):
             pass
 
     def _session_ranges(self, upload_url: str) -> list[Any] | None:
         """The byte ranges an upload session still waits for."""
         try:
-            response = self._http.get(upload_url)
-        except httpx.HTTPError:
+            response = http.fetch(self._http, self._http.build_request("GET", upload_url), service=self.service)
+        except (httpx.HTTPError, BackendError):
             return None
         answer = json_or_none(response) if response.status_code == 200 else None
         ranges = answer.get("nextExpectedRanges") if isinstance(answer, dict) else None
@@ -791,7 +825,10 @@ class _GraphDriver(StorageDriver):
         lost = False  # an earlier try may have reached Graph
         for attempt in range(4):
             try:
-                response = self._http.put(upload_url, content=chunk, headers=headers)
+                # The answer read up to its limit (http.fetch), but without a deadline: an upload's bytes take as long
+                # as they do.
+                response = http.fetch(self._http, self._http.build_request("PUT", upload_url, content=chunk, headers=headers),
+                                      service=self.service, ends=None)
             except httpx.HTTPError as error:
                 lost = True
                 if attempt == 3:
@@ -944,13 +981,15 @@ class _GraphDriver(StorageDriver):
         self._request("PATCH", self._url(self._item(path)), json={"parentReference": {"id": target["id"]}})
 
     def _wait_for_copy(self, monitor: str) -> None:
-        """Poll the monitor of an asynchronous copy (it needs no token) until it is done."""
+        """Poll the monitor of an asynchronous copy (it needs no token) until it is done, copy_timeout seconds at most,
+        the polls included."""
         deadline = time.monotonic() + self.copy_timeout
         delay = self.copy_poll
         while True:
             try:
-                response = self._http.get(monitor, headers={"Accept": "application/json"})
-            except httpx.HTTPError as error:
+                response = http.fetch(self._http, self._http.build_request("GET", monitor, headers={"Accept": "application/json"}),
+                                      service=self.service, ends=deadline)
+            except (httpx.HTTPError, BackendError) as error:  # BackendError: no answer before the deadline, or a long one
                 response = None
                 self.log.debug("copy monitor unreachable: %s", type(error).__name__)
             if response is not None:
@@ -1058,7 +1097,7 @@ class _GraphDriver(StorageDriver):
         while url and len(results) < limit and pages < 20:
             answer = self._json("GET", url)
             pages += 1
-            for item in answer.get("value") or []:
+            for item in _values(answer, self.service):
                 name = item.get("name") if isinstance(item, dict) else None
                 if not usable_name(name) or needle not in name.casefold() or "remoteItem" in item:
                     continue
@@ -1115,7 +1154,7 @@ class OneDriveAppDriver(_GraphDriver):
         tenant = str(config.get("tenant") or "").strip()
         if tenant.lower() in ("", "common", "organizations", "consumers"):
             errors["tenant"] = _("An app's own access needs the organization's tenant ID or domain, not common.")
-        if not _USER_RE.fullmatch(str(config.get("user") or "").strip()):
+        if not _usable_user(str(config.get("user") or "").strip()):
             errors["user"] = _("The user is their email address (user principal name) or object ID.")
         return errors
 
@@ -1131,11 +1170,11 @@ class OneDriveAppDriver(_GraphDriver):
         answer = self._token_request(self._http, self.config, {
             "grant_type": "client_credentials", "scope": f"{self.graph_root}/.default",
         })
-        return answer["access_token"], float(as_int(answer.get("expires_in")) or 3600)
+        return answer["access_token"], _lifetime(answer)
 
     def _drive(self) -> str:
         user = str(self.config.get("user") or "").strip()
-        if not _USER_RE.fullmatch(user):
+        if not _usable_user(user):
             raise DriverError(_("The user is their email address (user principal name) or object ID."))
         return f"/users/{urllib.parse.quote(user, safe='@')}/drive"
 
@@ -1221,7 +1260,9 @@ class SharePointDriver(_GraphDriver):
     @classmethod
     def _get(cls, client: httpx.Client, token: str, url: str) -> dict[str, Any]:
         try:
-            response = client.get(url, headers={"Accept": "application/json", "Authorization": f"Bearer {token}"})
+            response = http.fetch(client, client.build_request("GET", url, headers={"Accept": "application/json",
+                                                                                    "Authorization": f"Bearer {token}"}),
+                                  service=cls.service)
         except httpx.HTTPError as error:
             raise transport_error(error, cls.service) from error
         if response.status_code >= 400:
@@ -1241,7 +1282,7 @@ class SharePointDriver(_GraphDriver):
             if origin(next_url) != origin(cls.graph_root):
                 break
             answer = cls._get(client, token, next_url)
-            values += [value for value in answer.get("value") or [] if isinstance(value, dict)]
+            values += [value for value in _values(answer, cls.service) if isinstance(value, dict)]
             link = answer.get("@odata.nextLink")
             next_url = link if isinstance(link, str) and link else None
             pages -= 1

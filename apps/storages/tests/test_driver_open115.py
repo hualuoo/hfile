@@ -8,6 +8,7 @@ from __future__ import annotations
 import email.message
 import email.utils
 import io
+import json
 import os
 import threading
 import time
@@ -17,7 +18,7 @@ from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import _ids, open115
+from apps.storages.drivers import _ids, http, open115
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -28,6 +29,7 @@ from apps.storages.drivers.base import (
     Unsupported,
 )
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_open115 import APP_ID, Fail, Fake115, fake_v1_signature
 
 BROWSER = "Mozilla/5.0 (X11; Linux x86_64) TestBrowser/1.0"
@@ -797,6 +799,26 @@ class Open115Tests(FakeMixin, unittest.TestCase):
         with self.assertRaises(NotFound):
             driver.stat("/share/a.txt")
 
+    def test_changes_dont_reach_a_folder_moved_away_in_115(self):
+        # Mutations use a fresh listing after a folder moves within the storage.
+        self.fake.mkdirs("/public")
+        self.fake.mkdirs("/public/archive")
+        self.fake.put_file("/public/share/a.txt", b"a")
+        driver = self.new_driver("/public")
+        clock = FrozenClock()
+        with mock.patch.object(_ids, "time", clock):
+            self.assertEqual(names(driver.list("/share")), ["a.txt"])  # /share's id and listing are cached
+            with self.fake.lock:
+                self.fake.find("/public/share").parent = self.fake.find("/public/archive").id
+            clock.now += driver.verify_ttl + 1
+            with self.assertRaises(NotFound):
+                driver.delete("/share/a.txt")
+            driver.write("/share/new.txt", io.BytesIO(b"p"), 1)
+        self.assertIsNotNone(self.fake.find("/public/archive/share/a.txt"))
+        self.assertIsNone(self.fake.find("/public/archive/share/new.txt"))
+        self.assertIsNotNone(self.fake.find("/public/share/new.txt"))  # a new /share, in the base path
+        self.assertEqual(names(driver.list("/share")), ["new.txt"])
+
     # -- downloads
 
     def test_download_links(self):
@@ -894,6 +916,118 @@ class Open115Tests(FakeMixin, unittest.TestCase):
         self.assertEqual(set(errors), {"app_id", "base_path", "qps", "token_expires_at"})
         self.assertEqual(set(validate({"app_id": "abc def", "qps": True})), {"app_id", "qps"})
         self.assertEqual(set(validate({"app_id": None})), {"app_id"})
+        # The access token goes in a header, which httpx can only send in ASCII: every call was a 500.
+        self.assertEqual(set(validate({"app_id": APP_ID, "access_token": "ａｔ_ｆｕｌｌ"})), {"access_token"})
+        self.assertEqual(validate({"app_id": APP_ID, "access_token": "at_abc"}), {})
+
+    # -- deadlines, limits and odd answers
+
+    def slowly(self, start: bytes):
+        """An answer that begins with `start`, then sends a byte every 0.1 seconds for ten seconds, or until the test
+        ends (not with time.sleep(), which a later test may patch)."""
+        ended = threading.Event()
+        self.addCleanup(ended.set)
+
+        def body():
+            yield start
+            for _ in range(100):
+                if ended.wait(0.1):
+                    return
+                yield b" "
+        return Response(200, body(), {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+
+    def test_a_slow_answer(self):
+        """A call to 115 has http.CALL_SECONDS in all, its tries and turns under qps included, and so has a refresh
+        of the token: httpx only limits each read, so an answer coming slowly but steadily held the call as long as
+        it went on."""
+        for case, path in (("a listing", "/proapi/open/ufile/files"), ("a refresh", "/passport/open/refreshToken")):
+            with self.subTest(case):
+                driver = self.new_driver(token_expires_at=1 if case == "a refresh" else 0)
+                answer = lambda request, path=path: self.slowly(b'{"state": true, ') if request.path == path else None
+                started = time.monotonic()
+                with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                        self.assertRaises(BackendError):
+                    driver.list("/")
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_copy_has_no_deadline(self):
+        """115 may copy a big folder for long before it answers: that call isn't given up after
+        http.CALL_SECONDS."""
+        driver = self.new_driver()
+        driver.write("/c/a.txt", io.BytesIO(b"a"), 1)
+        driver.mkdir("/d")
+        ended = threading.Event()
+        self.addCleanup(ended.set)
+
+        def body():
+            yield b'{"state": true, "code": 0, "message": "", "data": []'
+            for _ in range(10):  # a second
+                if ended.wait(0.1):
+                    return
+                yield b" "
+            yield b"}"
+
+        answer = lambda request: (Response(200, body(), {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if request.path == "/proapi/open/ufile/copy" else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            driver.copy("/c", "/d")
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        driver = self.new_driver()
+        body = LongBody(b'{"state": true, "data": [], "count": 0, "cid": 0}')
+        answer = lambda request: (Response(200, body, {"Content-Type": "application/json"}, length=LONG)
+                                  if request.path == "/proapi/open/ufile/files" else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_pages_that_go_round(self):
+        """A page of nothing new (115 ignoring the offset) ends a listing with an error: with a count that says there
+        is more, a listing went on for 20,000 pages, a call each; and a listing has at most max_pages pages."""
+        def item(name):
+            return {"fid": "1" + str(len(name)) + name.encode().hex(), "fn": name, "fc": "1", "fs": 1, "pc": "pc", "aid": "1"}
+
+        driver = self.new_driver()
+        driver.max_pages = 3
+        for case, page in (("the same page", lambda n: [item("a.txt"), item("b.txt")]),
+                           ("no end", lambda n: [item(f"{n}.txt")])):
+            asked = []
+
+            def answer(request, page=page, asked=asked):
+                if request.path != "/proapi/open/ufile/files":
+                    return None
+                asked.append(request.arg("offset"))
+                return json_response({"state": True, "code": 0, "message": "", "cid": 0, "count": 10 ** 6,
+                                      "data": page(len(asked)) if len(asked) < 50 else []})
+
+            with self.subTest(case), self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+                driver.list("/")
+            self.assertEqual(len(asked), 3 if case == "no end" else 2, case)
+
+    def test_odd_numbers(self):
+        """The range of a second check of 5000 digits: int() raised a ValueError (it refuses more than 4300), a 500.
+        An expires_in of 400 digits went into the settings as the token's expiry: 7200 seconds (what 115 gives)
+        now, as when it isn't said."""
+        driver = self.new_driver(token_expires_at=1)
+        sign = {"state": True, "code": 0, "message": "", "data": {"status": 7, "sign_key": "k", "sign_check": "0-" + "9" * 5000}}
+        answer = lambda request: json_response(sign) if request.path == "/proapi/open/upload/init" else None
+
+        def refresh(request):
+            if request.path != "/passport/open/refreshToken":
+                return None
+            given = json.loads(self.fake.handle(request).body)
+            given["data"]["expires_in"] = 10 ** 400
+            return json_response(given)
+
+        with self.fake.server.intercepting(refresh):
+            self.assertEqual(driver.list("/"), [])
+        self.assertAlmostEqual(self.updates[-1]["token_expires_at"], time.time() + 7200, delta=60)
+        with self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+            driver.write("/s.txt", io.BytesIO(b"abc"), 3)
+        self.assertIsNone(open115._SIGN_RANGE.fullmatch("١-٢"))  # digits, but not ASCII ones
 
     def test_capabilities(self):
         cls = open115.Open115Driver
@@ -979,8 +1113,9 @@ class Open115InPlaceTests(FakeMixin, unittest.TestCase):
         for name in moving:
             self.driver.move(f"/big/{name}", "/big2")
         # Each folder's three pages, once: the duplicate-name check before each move uses the
-        # listing of /big2 the checks above fetched a moment ago (34 pages before this change).
-        self.assertEqual(self.pages() - before, 6)
+        # listing of /big2 the checks above fetched a moment ago (34 pages before this change). And
+        # one of /, older than verify_ttl, which tells that /big and /big2 are still there.
+        self.assertEqual(self.pages() - before, 7)
         self.assertEqual(self.fake.counts["/open/ufile/move"], 5)
         self.assertListingIsTheFakes("/big")
         self.assertListingIsTheFakes("/big2")
@@ -988,7 +1123,7 @@ class Open115InPlaceTests(FakeMixin, unittest.TestCase):
             with self.assertRaises(NotFound):
                 self.driver.stat(f"/big/{name}")
             self.assertEqual(self.driver.stat(f"/big2/{name}").name, name)
-        self.assertEqual(self.pages() - before, 6)
+        self.assertEqual(self.pages() - before, 7)
         with self.assertRaises(NotFound):
             self.driver.stat("/big/e12/inner.txt")  # the moved folder's old path is gone at once
         self.assertEqual(names(self.driver.list("/big2/e12")), ["inner.txt"])
@@ -1007,7 +1142,9 @@ class Open115InPlaceTests(FakeMixin, unittest.TestCase):
             with self.assertRaises(NotFound):
                 self.driver.stat(f"/big/{new}")
             self.driver.rename(f"/big/{old}", new)
-        self.assertEqual(self.pages() - before, 3)  # the folder's three pages, once (27 before this change)
+        # The folder's three pages, once (27 before this change), and / (older than verify_ttl), which tells that
+        # /big is still there.
+        self.assertEqual(self.pages() - before, 4)
         self.assertListingIsTheFakes("/big")
         for old, new in renames.items():
             with self.assertRaises(NotFound):
@@ -1067,10 +1204,10 @@ class Open115InPlaceTests(FakeMixin, unittest.TestCase):
         # A listing updated in place still expires listing_ttl seconds after 115 gave it.
         fetched = self.clock.now
         self.fake.add(folder_id, "late.txt", False, b"late")  # made in 115's own app
-        self.clock.now = fetched + 20
-        self.driver.delete("/w/a.txt")  # our change, 20 seconds after the fetch
+        self.clock.now = fetched + self.driver.verify_ttl - 1
+        self.driver.delete("/w/a.txt")  # our change, using that listing (a change lists an older one again)
         with self.assertRaises(NotFound):
-            self.driver.stat("/w/late.txt")  # a miss in a listing 20 seconds old is believed, as before
+            self.driver.stat("/w/late.txt")  # a miss in a listing seconds old is believed, as before
         self.clock.now = fetched + self.driver.listing_ttl + 0.5
         self.assertEqual(self.driver.stat("/w/late.txt").size, 4)
         self.assertListingIsTheFakes("/w")
@@ -1188,8 +1325,8 @@ class Open115InPlaceTests(FakeMixin, unittest.TestCase):
         listed = []
         real = self.driver._folder_id
 
-        def folder_id(path):
-            found = real(path)
+        def folder_id(path, **options):
+            found = real(path, **options)
             if threading.current_thread() is lister and path == "/p/A":  # the old id; now the rename
                 resolved.set()
                 resume.wait(10)

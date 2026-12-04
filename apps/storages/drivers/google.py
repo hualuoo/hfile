@@ -40,9 +40,18 @@ Requests
     Google's API quotas apply: a throttled request (and a read that failed) is repeated with
     Google's exponential backoff and jitter: twice within about 3 seconds for what a page shows, up
     to seven times (1, 2, 4 ... 32 seconds apart) in uploads and copies, then fails with a message.
+    Answers are read up to http.ANSWER_BYTES (http.fetch()), each call's tries and waits within
+    http.CALL_SECONDS; in uploads, each try's (the waits take minutes), and an upload's bytes take as
+    long as they do; in copies, the copy's deadline. Downloads stream. A listing has at most
+    `max_pages` pages; a page token given before, or a page of nothing new, is an error
+    (_cloud.Pages).
 
 Changes
-    delete moves to the trash (Google empties it after 30 days).
+    delete moves to the trash (Google empties it after 30 days). copy: a file is copied by Drive; a
+    folder is made anew and what is in it copied an item at a time (by the site, Drive copies no
+    folders), for at most `copy_seconds` (five minutes, the waits included) rather than hold a thread
+    of the site as long as the folder is large. A folder copy that stops then, or fails, leaves what
+    it copied in the target folder, and the error says how many items those are.
 
 Uploads
     Uploads are resumable, in chunks of 8 MiB, a new file or the new content of the existing
@@ -96,11 +105,14 @@ from typing import Any, BinaryIO, ClassVar
 
 import httpx
 
-from django.utils.translation import gettext, gettext_lazy
+from django.utils.translation import gettext, gettext_lazy, ngettext
 
 from . import filetypes, http, paths
 from ._cloud import (
+    MAX_DIGITS,
+    MAX_PAGES,
     KeyedLocks,
+    Pages,
     TokenCache,
     TTLCache,
     as_int,
@@ -262,6 +274,13 @@ def _stem(name: str) -> str | None:
     return None
 
 
+def _lifetime(answer: Mapping[str, Any]) -> float:
+    """The seconds the access token of a token endpoint's answer lasts: its expires_in, or an hour when it doesn't
+    say, or says what no token lasts (more than a day; a number of 400 digits was an OverflowError in float())."""
+    seconds = as_int(answer.get("expires_in"))
+    return float(seconds) if seconds is not None and 0 < seconds <= 86400 else 3600.0
+
+
 def _backoff(attempt: int, *, patient: bool) -> float:
     """Seconds to wait after the `attempt`-th try of a request failed. Patient (uploads, copies):
     Google's truncated exponential backoff, 2^n seconds up to _LONGEST_WAIT plus up to a second at
@@ -382,6 +401,8 @@ class GoogleDriveDriver(StorageDriver):
     #: Bytes per PUT of a resumable upload; a multiple of 256 KiB (Drive's rule for all but the last).
     chunk_size: ClassVar[int] = 8 * 1024 * 1024
     page_size: ClassVar[int] = 1000
+    #: Pages of a folder's listing asked for at most: a million items at 1000 a page.
+    max_pages: ClassVar[int] = MAX_PAGES
     folder_cache_ttl: ClassVar[float] = 300.0
     #: Seconds a cached folder checked before a change counts as checked (bulk uploads into one
     #: folder don't check it for every file).
@@ -390,6 +411,8 @@ class GoogleDriveDriver(StorageDriver):
     search_pages: ClassVar[int] = 10
     #: Scales the waits before repeating a request (tests make it small).
     retry_delay: ClassVar[float] = 1.0
+    #: Seconds a copy goes on at most, its waits included: a folder is copied an item at a time.
+    copy_seconds: ClassVar[float] = 300.0
 
     def __init__(self, config: Mapping[str, Any], *, on_update=None):
         super().__init__(config, on_update=on_update)
@@ -472,8 +495,9 @@ class GoogleDriveDriver(StorageDriver):
                 if page:
                     params["pageToken"] = page
                 try:
-                    response = client.get(cls.api_root + "/drive/v3/drives", params=params,
-                                          headers={"Authorization": f"Bearer {token}"})
+                    response = http.fetch(client, client.build_request("GET", cls.api_root + "/drive/v3/drives", params=params,
+                                                                       headers={"Authorization": f"Bearer {token}"}),
+                                          service=SERVICE)
                 except httpx.HTTPError as error:
                     raise transport_error(error, SERVICE) from error
                 if response.status_code >= 400:
@@ -509,10 +533,10 @@ class GoogleDriveDriver(StorageDriver):
         data = {"client_id": client_id, "client_secret": secret, **fields}
         try:
             if client is not None:
-                response = client.post(cls.token_endpoint, data=data)
+                response = http.fetch(client, client.build_request("POST", cls.token_endpoint, data=data), service="Google")
             else:
                 with http.client() as own:
-                    response = own.post(cls.token_endpoint, data=data)
+                    response = http.fetch(own, own.build_request("POST", cls.token_endpoint, data=data), service="Google")
         except httpx.HTTPError as error:
             raise transport_error(error, "Google") from error
         body = json_or_none(response)
@@ -546,7 +570,7 @@ class GoogleDriveDriver(StorageDriver):
         new = answer.get("refresh_token")
         if isinstance(new, str) and new and new != refresh:
             self.update_config({"refresh_token": new})
-        return answer["access_token"], float(as_int(answer.get("expires_in")) or 3600)
+        return answer["access_token"], _lifetime(answer)
 
     # -- requests
 
@@ -556,11 +580,15 @@ class GoogleDriveDriver(StorageDriver):
         """One API request with the bearer token. A 401 refreshes the token and repeats once. A
         throttled request, and a GET that failed (5xx, no connection), is tried up to _TRIES times,
         _PATIENT_TRIES in _patiently(), with a wait before each repeat (_pause). `repeatable`: a POST
-        or PATCH that makes nothing by itself (an upload session's start) is repeated like a GET."""
+        or PATCH that makes nothing by itself (an upload session's start) is repeated like a GET.
+        The answer is read whole (http.fetch()) unless `stream`. A call has http.CALL_SECONDS for all its
+        tries and waits; in _patiently(), the deadline it was given, or else each try has them: Google's
+        full backoff alone waits some 100 seconds."""
         if not url.startswith(("http://", "https://")):
             url = self.api_root + url
         patient = getattr(self._patience, "on", False)
         tries = _PATIENT_TRIES if patient else _TRIES
+        ends = getattr(self._patience, "ends", None) if patient else time.monotonic() + http.CALL_SECONDS
         safe = method == "GET" or repeatable
         attempt = 0
         while True:
@@ -571,9 +599,13 @@ class GoogleDriveDriver(StorageDriver):
             try:
                 request = self._http.build_request(method, url, params=params, json=json, content=content,
                                                    headers=all_headers)
-                response = self._http.send(request, stream=stream)
+                if stream:
+                    response = self._http.send(request, stream=True)
+                else:
+                    response = http.fetch(self._http, request, service=SERVICE,
+                                          ends=ends if ends is not None else time.monotonic() + http.CALL_SECONDS)
             except httpx.HTTPError as error:
-                if safe and attempt < tries and self._pause(attempt, None, patient=patient):
+                if safe and attempt < tries and self._pause(attempt, None, patient=patient, ends=ends):
                     continue
                 raise transport_error(error, SERVICE) from error
             status = response.status_code
@@ -587,33 +619,38 @@ class GoogleDriveDriver(StorageDriver):
                 self._tokens.invalidate(token)
                 continue
             if attempt < tries and (self._throttled(response) or (status >= 500 and safe)) \
-                    and self._pause(attempt, response, patient=patient):
+                    and self._pause(attempt, response, patient=patient, ends=ends):
                 continue
             raise _error_from(response)
 
-    def _pause(self, attempt: int, response: httpx.Response | None, *, patient: bool) -> bool:
+    def _pause(self, attempt: int, response: httpx.Response | None, *, patient: bool,
+               ends: float | None = None) -> bool:
         """Wait before repeating a request after its `attempt`-th try failed: as long as its answer
         asks (Retry-After), else _backoff. False, without waiting, when the answer asks for longer
-        than is worth it."""
+        than is worth it, or the wait would end after `ends` (a time.monotonic())."""
         wait: float | None = _backoff(attempt, patient=patient)
         if response is not None:
             wait = retry_after(response, default=wait, longest=2 * _LONGEST_WAIT if patient else 5.0)
             if wait is None:
                 return False
-        time.sleep(wait * self.retry_delay)
+        wait *= self.retry_delay
+        if ends is not None and time.monotonic() + wait >= ends:
+            return False
+        time.sleep(wait)
         return True
 
     @contextlib.contextmanager
-    def _patiently(self) -> Iterator[None]:
+    def _patiently(self, ends: float | None = None) -> Iterator[None]:
         """Requests made inside (by this thread) wait out throttling and failures with Google's full
         exponential backoff: uploads and copies, which take their time anyway. Google's quota is per
-        user and minute, and a folder copy left half-done can't simply be started again."""
-        before = getattr(self._patience, "on", False)
-        self._patience.on = True
+        user and minute, and a folder copy left half-done can't simply be started again. `ends` (a
+        time.monotonic()): the deadline of all of them; without it each try has http.CALL_SECONDS."""
+        before = getattr(self._patience, "on", False), getattr(self._patience, "ends", None)
+        self._patience.on, self._patience.ends = True, ends
         try:
             yield
         finally:
-            self._patience.on = before
+            self._patience.on, self._patience.ends = before
 
     def _throttled(self, response: httpx.Response) -> bool:
         """429, or 403 rateLimitExceeded / userRateLimitExceeded: Google says to repeat it after a wait."""
@@ -666,21 +703,20 @@ class GoogleDriveDriver(StorageDriver):
         params = self._drive_params() if folder is None else self._folder_params(folder)
         params.update(q=q, fields=f"nextPageToken,files({ITEM_FIELDS})",
                       pageSize=str(min(page_size or self.page_size, 1000)))
-        pages = 0
-        seen: set[str] = set()
+        asked = 0
+        pages = Pages(SERVICE, self.max_pages)
         while True:
-            pages += 1
+            asked += 1
             body = self._json(self._call("GET", "/drive/v3/files", params=params))
             files = body.get("files")
             if not isinstance(files, list):
                 raise BackendError(gettext("The file list from Google Drive is wrong."))
             yield from (raw for raw in files if isinstance(raw, dict))
             token = body.get("nextPageToken")
-            if not isinstance(token, str) or not token or (max_pages and pages >= max_pages):
+            if not isinstance(token, str) or not token or (max_pages and asked >= max_pages):
                 return
-            if token in seen:
-                raise BackendError(gettext("Google Drive repeated a page token. Please try again later."))
-            seen.add(token)
+            # The next page, unless Drive would go round without end: a token it gave before, a page of nothing new.
+            pages.next_page(token, [raw.get("id") for raw in files if isinstance(raw, dict)])
             params["pageToken"] = token
 
     def _get(self, file_id: str, fields: str = ITEM_FIELDS) -> dict[str, Any]:
@@ -1080,9 +1116,12 @@ class GoogleDriveDriver(StorageDriver):
 
     def _session_put(self, session: str, body: bytes, content_range: str) -> httpx.Response | None:
         """One PUT to the upload session (no token: the session URI is the credential); None when
-        the connection failed."""
+        the connection failed. Its answer is read up to its limit (http.fetch()); asking what Google has (no
+        body) has a deadline, sending bytes none: they take as long as they do."""
         try:
-            return self._http.put(session, content=body, headers={"Content-Range": content_range})
+            request = self._http.build_request("PUT", session, content=body, headers={"Content-Range": content_range})
+            return http.fetch(self._http, request, service=SERVICE,
+                              ends=None if body else time.monotonic() + http.CALL_SECONDS)
         except httpx.HTTPError as error:
             self.log.info("upload chunk failed: %s", type(error).__name__)
             return None
@@ -1109,7 +1148,8 @@ class GoogleDriveDriver(StorageDriver):
         if not value:
             return 0
         last = value.rpartition("-")[2]
-        if not value.startswith("bytes=0-") or not (last.isascii() and last.isdigit()):  # not "²" (STOR-17)
+        # Not "²" (STOR-17), nor more digits than any size has: int() refuses over 4300 (ValueError).
+        if not value.startswith("bytes=0-") or not (last.isascii() and last.isdigit() and len(last) <= MAX_DIGITS):
             raise BackendError(gettext("The upload progress from Google Drive is wrong."))
         return int(last) + 1
 
@@ -1293,9 +1333,10 @@ class GoogleDriveDriver(StorageDriver):
             raise BackendError(gettext("The data Google Drive returned for the copy is wrong."))
         return new_id
 
-    def _copy_children(self, source: _Item, target_id: str, made: set[str], depth: int) -> None:
+    def _copy_children(self, source: _Item, target_id: str, made: set[str], depth: int, ends: float) -> None:
         """Copy everything in a folder, duplicates and names HFile doesn't show included; only the
-        Workspace types without an export (forms, sites) are skipped.
+        Workspace types without an export (forms, sites) are skipped. BackendError when `ends` (a
+        time.monotonic()) comes first.
 
         `made` are the copies made so far: when the target is inside the source (through a
         shortcut), they show up among the children and must not be copied again, for ever.
@@ -1305,15 +1346,19 @@ class GoogleDriveDriver(StorageDriver):
         for child in self._children(source):
             if child.id in made or not _visible(child):
                 continue
+            if time.monotonic() >= ends:
+                raise BackendError(ngettext("It took longer than %(seconds)s second.", "It took longer than %(seconds)s seconds.",
+                                            int(self.copy_seconds)) % {"seconds": int(self.copy_seconds)})
             new_id = self._copy_one(child, target_id, child.name)
             made.add(new_id)
             if child.is_dir and not child.shortcut:
-                self._copy_children(child, new_id, made, depth + 1)
+                self._copy_children(child, new_id, made, depth + 1, ends)
 
     def copy(self, path: str, folder: str) -> None:
         if path == paths.ROOT or paths.is_inside(folder, path):
             raise DriverError(gettext("A folder can't be copied into itself."))
-        with self._patiently():
+        ends = time.monotonic() + self.copy_seconds
+        with self._patiently(ends):
             item = self._lookup(path, verify=True)
             target = self._lookup(folder, verify=True)
             if not target.is_dir:
@@ -1324,4 +1369,14 @@ class GoogleDriveDriver(StorageDriver):
                     raise AlreadyExists()
                 created = self._copy_one(item, target.target, item.name)  # a Doc's Drive name has no extension
             if item.is_dir and not item.shortcut:
-                self._copy_children(item, created, {created}, 1)
+                made = {created}
+                try:
+                    self._copy_children(item, created, made, 1, ends)
+                except DriverError as error:
+                    # Stopped part of the way (out of time, or a failure): what it copied stays, and it isn't the
+                    # whole folder. Copied again, the name is taken: the partial copy has to go first.
+                    copied = len(made) - 1
+                    raise DriverError(ngettext(
+                        "Copying the folder stopped after %(count)s item: %(error)s The incomplete copy is in the target folder: delete it, then copy again.",
+                        "Copying the folder stopped after %(count)s items: %(error)s The incomplete copy is in the target folder: delete it, then copy again.",
+                        copied) % {"count": copied, "error": error.message}) from error

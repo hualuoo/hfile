@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import threading
 import time
 import unittest
 from unittest import mock
@@ -19,10 +20,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from apps.storages.drivers import driver_class, upyun
+from apps.storages.drivers import driver_class, http, upyun
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, InvalidPath, NotFound
 from apps.storages.drivers.upyun import UpYunDriver, anti_leech_token, form_signature, signature, upyun_error
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, FakeServer, LongBody, Response, json_response
 from apps.storages.tests.fake_upyun import FakeUpYun
 
 fake: FakeUpYun
@@ -332,6 +334,28 @@ class ErrorTests(unittest.TestCase):
         self.assertLess(abs(d.clock_offset - 7200), 60)
         self.assertIsNone(upyun._http_date("Fri, 31 Dec 9999 23:59:59 +99999999999999999999"))
 
+    def test_a_date_far_off_isnt_taken_for_the_time(self):
+        """A 401 dated far off (by a proxy, say) set our clock by it: dated in the year 9999, no request could be dated
+        after it (email.utils.formatdate() refuses the year 10000, a 500), so none went out to set the clock back; dated
+        1900, every request was dated 1900. A Date more than a day off our clock isn't believed: UpYun's error stands
+        (correct the server's time), as on S3."""
+        for date in ("Fri, 31 Dec 9999 23:59:59 GMT", "Mon, 01 Jan 1900 00:00:00 GMT"):
+            calls = []
+
+            def handler(request, date=date, calls=calls):
+                calls.append(request.headers["Date"])
+                if len(calls) == 1:
+                    return httpx.Response(401, headers={"Date": date},
+                                          json={"msg": "date offset error", "code": 40100002, "id": "x"})
+                return httpx.Response(200, headers={"x-upyun-file-type": "file", "x-upyun-file-size": "3"})
+
+            with self.subTest(date=date):
+                d = make(self, attrs={"transport": httpx.MockTransport(handler)})
+                with self.assertRaises(AuthError):
+                    d.stat("/a.txt")
+                self.assertEqual(d.clock_offset, 0.0)
+                self.assertEqual(d.stat("/a.txt").size, 3)
+
     def test_missing_and_short(self):
         d = make(self)
         with self.assertRaises(NotFound):
@@ -357,6 +381,95 @@ class DigitTests(unittest.TestCase):
         error = upyun_error(500, "²", "odd")
         self.assertIsInstance(error, BackendError)
         self.assertIn("odd", error.message)
+
+    def test_a_code_of_too_many_digits(self):
+        """int() refuses more than 4300 digits (ValueError): the storage's error, without the code, as for "²"."""
+        error = upyun_error(500, "9" * 5000, "odd")
+        self.assertIsInstance(error, BackendError)
+        self.assertEqual(error.code, 0)
+        self.assertEqual(upyun_error(403, "40300004").code, 40300004)
+
+
+class AnswerTests(unittest.TestCase):
+    """What a server in UpYun's place may answer: slowly, without end, pages that go round, odd numbers and JSON."""
+
+    def serve(self, answer) -> UpYunDriver:
+        """A driver of a server whose every answer is answer(request); its slow answers end with the test."""
+        server = FakeServer(answer).start()
+        self.addCleanup(server.close)
+        self.ended = threading.Event()
+        self.addCleanup(self.ended.set)  # before close(), which waits for the answers being sent
+        return make(self, attrs={"api_url": server.url})
+
+    def test_a_slow_answer(self):
+        """A request has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the request (and the admin waiting on 测试连接) as long as it went on."""
+        def body():
+            yield b'{"files": ['
+            for _ in range(100):
+                if self.ended.wait(0.1):
+                    return
+                yield b" "
+
+        d = self.serve(lambda request: Response(200, body(), {"Content-Type": "application/json",
+                                                              "Transfer-Encoding": "chunked"}))
+        started = time.monotonic()
+        with mock.patch.object(http, "CALL_SECONDS", 0.5), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read (32 MiB, as before), and of an error's the first 64 KiB."""
+        for status in (200, 500):
+            body = LongBody(b'{"files": [], "msg": "long"}')
+            d = self.serve(lambda request, status=status, body=body: Response(status, body, {"Content-Type": "application/json"},
+                                                                                length=LONG))
+            with self.subTest(status=status), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                    self.assertRaises(BackendError):
+                d.list("/")
+            self.assertLess(body.sent, LONG // 4)
+
+    def test_pages_that_go_round(self):
+        """An iter given before (not only the last one), or a page of nothing new, ends a listing with an error; and
+        a listing has at most max_pages pages."""
+        def item(name):
+            return {"name": name, "type": "file", "length": 1, "last_modified": 1700000000}
+
+        cases = (
+            ("the same iters", lambda n: {"files": [item(f"{n}.txt")], "iter": "odd" if n % 2 else "even"}),
+            ("the same page", lambda n: {"files": [item("a.txt"), item("b.txt")], "iter": f"i{n}"}),
+            ("no end", lambda n: {"files": [item(f"{n}.txt")], "iter": f"i{n}"}),
+        )
+        for case, page in cases:
+            asked = []
+
+            def answer(request, page=page, asked=asked):
+                asked.append(request.header("x-list-iter"))
+                return json_response(page(len(asked)) if len(asked) < 50 else {"files": []})
+
+            d = self.serve(answer)
+            d.max_pages = 3
+            with self.subTest(case), self.assertRaises(BackendError):
+                d.list("/")
+            self.assertEqual(len(asked), 2 if case == "the same page" else 3, case)
+
+    def test_odd_numbers_and_json(self):
+        """A size of 400 digits was taken as it was; JSON nested very deep (40 KB of [[[...]]]) raised RecursionError,
+        in a listing and in an error's answer, and an iter that isn't a string a TypeError: a 500 each."""
+        answers = {
+            "size": json_response({"files": [{"name": "a.txt", "type": "file", "length": "9" * 400}]}),
+            "deep": Response(200, b"[" * 40000, {"Content-Type": "application/json"}),
+            "deep error": Response(500, b"[" * 40000, {"Content-Type": "application/json"}),
+            "iter": json_response({"files": [{"name": "a.txt", "type": "file", "length": 1}], "iter": 5}),
+        }
+        for case, response in answers.items():
+            d = self.serve(lambda request, response=response: response)
+            with self.subTest(case):
+                if case == "size":
+                    self.assertEqual([(e.name, e.size) for e in d.list("/")], [("a.txt", None)])
+                else:
+                    with self.assertRaises(BackendError):
+                        d.list("/")
 
 
 class ParamsTests(unittest.TestCase):

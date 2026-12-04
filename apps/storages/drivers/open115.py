@@ -6,7 +6,10 @@ Paths
     "0", and a path is found by listing each folder from there. Folder ids are cached for
     `folder_ttl` seconds (five minutes), and a listing forgets the cached folders below it that
     are gone or are another folder now; a folder moved or renamed in 115's own apps can still be
-    reached through its old path until one of these happens. Our own renames, moves and deletes
+    read through its old path until one of these happens. Changes find their paths through
+    listings 115 gave at most `verify_ttl` seconds ago (ten), listing the folders on the way again
+    when theirs are older, so they don't land in, or take from, a folder moved away (a listing a
+    folder level, once in those seconds for a batch). Our own renames, moves and deletes
     drop the cached ids at and below the old path at once, and an id 115 no longer knows is
     dropped and looked up again. (115 answers a listing of an unknown folder id with the listing
     of the root, so every listing checks the folder id in the answer.) Files are found in the
@@ -54,7 +57,11 @@ Params
 
 Requests
     Every call waits its turn under `qps`, at most `queue_wait` seconds (then BackendError, so
-    that a burst doesn't hold all of the site's threads).
+    that a burst doesn't hold all of the site's threads). A call, its tries and turns included, has
+    http.CALL_SECONDS, and its answer is read up to http.ANSWER_BYTES (http.fetch()); a copy (115
+    may copy a big folder for long), the bytes of an upload and its last step (115's callback through
+    OSS) have no deadline. A listing has at most `max_pages` pages; a page of nothing new is an
+    error (_cloud.Pages).
 
 Changes
     Deleting moves the file or folder to 115's recycle bin (回收站).
@@ -120,9 +127,12 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     RateLimiter,
     TTLCache,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     parse_time,
@@ -158,7 +168,7 @@ _TOKEN_CODES = {99, 40101017, 40140123, 40140124, 40140125, 40140126}  # access 
 _DEAD_GRANT_CODES = {40140114, 40140115, 40140116, 40140119, 40140120}  # log in again
 _RETRY_CODES = {40110000, 40140121}  # "请求异常需要重试", "access_token 刷新失败"
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
-_SIGN_RANGE = re.compile(r"(\d+)-(\d+)")
+_SIGN_RANGE = re.compile(r"([0-9]{1,19})-([0-9]{1,19})")  # ASCII digits, as many as a size has (int() refuses 4300)
 
 
 # --- answers and errors -----------------------------------------------------------------------------
@@ -187,6 +197,13 @@ def _message(answer: Mapping[str, Any]) -> str:
 
 def _token_refused(answer: Mapping[str, Any]) -> bool:
     return _code(answer) in _TOKEN_CODES
+
+
+def _lifetime(data: Mapping[str, Any]) -> int:
+    """The seconds a new access token lasts: its expires_in, or 7200 (what 115 gives) when it doesn't say, or says
+    what no token lasts (more than 30 days), which would go into the settings as its expiry."""
+    seconds = as_int(data.get("expires_in"))
+    return seconds if seconds is not None and 0 < seconds <= 30 * 86400 else 7200
 
 
 def _error(answer: Mapping[str, Any]) -> DriverError:
@@ -471,6 +488,7 @@ class Open115Driver(IdDriver):
     passport_root: ClassVar[str] = "https://passportapi.115.com"
     qrcode_root: ClassVar[str] = "https://qrcodeapi.115.com"
     page_size: ClassVar[int] = 1150  # entries per listing call (115's maximum)
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: over a million entries
     search_page_size: ClassVar[int] = 100
     link_ttl: ClassVar[float] = 600.0  # seconds a download link is reused
     single_put_limit: ClassVar[int] = 64 * 1024 * 1024  # larger files go up in parts
@@ -513,6 +531,8 @@ class Open115Driver(IdDriver):
         expires = config.get("token_expires_at")
         if expires is not None and (type(expires) is not int or expires < 0):
             errors["token_expires_at"] = gettext("The access token expiry should be an integer of at least 0 (Unix seconds).")
+        if (message := check_header(config.get("access_token"), gettext("Access token"))):  # in a header, as it is
+            errors["access_token"] = message
         return errors
 
     @classmethod
@@ -543,11 +563,11 @@ class Open115Driver(IdDriver):
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=")
         with http.client() as client:
             try:
-                response = client.post(cls.passport_root + "/open/authDeviceCode", data={
+                response = http.fetch(client, client.build_request("POST", cls.passport_root + "/open/authDeviceCode", data={
                     "client_id": app_id,
                     "code_challenge": challenge.decode("ascii"),
                     "code_challenge_method": "sha256",
-                })
+                }), service=SERVICE)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
         answer = _answer(response)
@@ -578,8 +598,12 @@ class Open115Driver(IdDriver):
         state = {key: arg(key) for key in ("uid", "time", "sign", "code_verifier", "qrcode")}
         with http.client(timeout=cls.qr_poll_timeout) as client:
             try:
-                response = client.get(cls.qrcode_root + "/get/status/",
-                                      params={"uid": state["uid"], "time": state["time"], "sign": state["sign"]})
+                # A long poll: 115 answers when something happens, or after a while. A wait longer than
+                # qr_poll_timeout (each read's) is a long poll that ran out: nothing happened yet. The whole call
+                # has http.CALL_SECONDS (fetch()).
+                request = client.build_request("GET", cls.qrcode_root + "/get/status/",
+                                               params={"uid": state["uid"], "time": state["time"], "sign": state["sign"]})
+                response = http.fetch(client, request, service=SERVICE)
             except httpx.TimeoutException:  # a long poll that ran out: nothing happened yet
                 return cls._qr_answer(state, gettext("Waiting for the scan…"))
             except httpx.HTTPError as error:
@@ -596,8 +620,9 @@ class Open115Driver(IdDriver):
             if status != 2:
                 return {"message": gettext('The scan login was canceled. Please click "Scan to log in" again.')}
             try:
-                response = client.post(cls.passport_root + "/open/deviceCodeToToken",
-                                       data={"uid": state["uid"], "code_verifier": state["code_verifier"]})
+                response = http.fetch(client, client.build_request("POST", cls.passport_root + "/open/deviceCodeToToken",
+                                                                   data={"uid": state["uid"], "code_verifier": state["code_verifier"]}),
+                                      service=SERVICE)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
         answer = _answer(response)
@@ -607,7 +632,7 @@ class Open115Driver(IdDriver):
         access, refresh = data.get("access_token"), data.get("refresh_token")
         if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh:
             raise BackendError(gettext("115's answer has no token. Please scan to log in again."))
-        lifetime = as_int(data.get("expires_in")) or 7200
+        lifetime = _lifetime(data)
         return {
             "changes": {"access_token": access, "refresh_token": refresh,
                         "token_expires_at": int(time.time()) + lifetime},
@@ -653,9 +678,11 @@ class Open115Driver(IdDriver):
         refresh = self.config.get("refresh_token")
         if not refresh:
             raise AuthError(gettext("Not authorized yet: click \"Scan to log in\" in the storage source's settings and scan with the 115 phone app."))
+        ends = time.monotonic() + http.CALL_SECONDS  # its turn under qps included
         self._limiter.wait()
         try:
-            response = self._http.post(self.passport_root + "/open/refreshToken", data={"refresh_token": refresh})
+            request = self._http.build_request("POST", self.passport_root + "/open/refreshToken", data={"refresh_token": refresh})
+            response = http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         answer = _answer(response)
@@ -674,7 +701,7 @@ class Open115Driver(IdDriver):
         access, new_refresh = data.get("access_token"), data.get("refresh_token")
         if not isinstance(access, str) or not access or not isinstance(new_refresh, str) or not new_refresh:
             raise BackendError(gettext("115's token refresh answer has no token. Please try again later."))
-        lifetime = as_int(data.get("expires_in")) or 7200
+        lifetime = _lifetime(data)
         self.log.info("refreshed the access token")
         # The old refresh token is dead now: save the new one before anything else.
         self.update_config({"access_token": access, "refresh_token": new_refresh,
@@ -684,16 +711,20 @@ class Open115Driver(IdDriver):
     # -- requests
 
     def _call(self, method: str, path: str, *, params: Mapping[str, Any] | None = None,
-              data: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
-        """One proapi call; returns the answer with "state": true, else raises."""
+              data: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None,
+              takes_long: bool = False) -> dict[str, Any]:
+        """One proapi call; returns the answer with "state": true, else raises. Its tries, and their turns under qps,
+        have http.CALL_SECONDS in all (http.fetch()); none when it `takes_long`."""
+        ends = None if takes_long else time.monotonic() + http.CALL_SECONDS
         for attempt in range(2):
             token = self._access_token()
             all_headers = {"Authorization": f"Bearer {token}"}
             all_headers.update(headers or {})
             self._limiter.wait()
             try:
-                response = self._http.request(method, self.api_root + path, params=params, data=data,
-                                              headers=all_headers)
+                request = self._http.build_request(method, self.api_root + path, params=params, data=data,
+                                                   headers=all_headers)
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             answer = _answer(response)
@@ -762,7 +793,8 @@ class Open115Driver(IdDriver):
                 self._sts_cached = None
 
     def _oss_send(self, sts: _Sts, method: str, bucket: str, key: str, *, sub: list[tuple[str, str | None]],
-                  headers: Mapping[str, str], content: bytes | Iterator[bytes] | None) -> httpx.Response:
+                  headers: Mapping[str, str], content: bytes | Iterator[bytes] | None,
+                  ends: float | None = None) -> httpx.Response:
         endpoint = httpx.URL(sts.endpoint)
         host = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
         netloc = host + (f":{endpoint.port}" if endpoint.port else "")
@@ -779,7 +811,8 @@ class Open115Driver(IdDriver):
         resource = f"/{bucket}/{key}" + (f"?{_sub_resources(sub)}" if sub else "")
         all_headers["Authorization"] = f"OSS {sts.key_id}:{oss_signature(sts.secret, method, all_headers, resource)}"
         try:
-            return self._http.request(method, url, headers=all_headers, content=content)
+            return http.fetch(self._http, self._http.build_request(method, url, headers=all_headers, content=content),
+                              service=OSS_SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, OSS_SERVICE) from None
 
@@ -787,14 +820,17 @@ class Open115Driver(IdDriver):
              headers: Mapping[str, str] | None = None,
              body: Callable[[], bytes | Iterator[bytes]] | None = None) -> httpx.Response:
         """One OSS request, repeated on 5xx and broken connections, and once with new STS keys
-        when OSS says they expired; `body` makes the request body afresh for every try."""
+        when OSS says they expired; `body` makes the request body afresh for every try. The tries have
+        http.CALL_SECONDS in all, but those with a body: an upload's bytes, or the end of a multipart upload
+        (OSS asks 115 then, which makes the file), take as long as they do."""
         renewed = False
         attempt = 0
+        ends = None if body is not None else time.monotonic() + http.CALL_SECONDS
         while True:
             sts = self._sts()
             try:
                 response = self._oss_send(sts, method, bucket, key, sub=sub or [], headers=headers or {},
-                                          content=body() if body is not None else None)
+                                          content=body() if body is not None else None, ends=ends)
             except BackendError:
                 attempt += 1
                 if attempt >= self.oss_retries:
@@ -1018,7 +1054,8 @@ class Open115Driver(IdDriver):
         """
         nodes: list[_Node] = []
         offset = 0
-        for _ in range(20000):  # 23 million entries: a folder can't be that big, 115 would be looping
+        pages = Pages(SERVICE, self.max_pages)
+        while True:
             answer = self._call("GET", "/open/ufile/files", params={
                 "cid": folder_id, "show_dir": 1, "limit": self.page_size, "offset": offset,
                 "o": "file_name", "asc": 1, "custom_order": 2})
@@ -1037,7 +1074,8 @@ class Open115Driver(IdDriver):
             count = as_int(answer.get("count")) or 0
             if not items or offset >= count:
                 return nodes
-        raise BackendError(gettext("The 115 file list never ends. Please try again later."))
+            # The next page, unless 115 would go round without end: a page of nothing new (it ignored the offset).
+            pages.next_page(offset, [item.get("fid") for item in items if isinstance(item, dict)])
 
     def _create_node(self, parent_id: str, name: str) -> _Node:
         answer = self._call("POST", "/open/folder/add", data={"pid": parent_id, "file_name": name})
@@ -1056,7 +1094,9 @@ class Open115Driver(IdDriver):
         self._call("POST", "/open/ufile/move", data={"file_ids": node.id, "to_cid": target_id})
 
     def _copy_node(self, node: _Node, target_id: str) -> None:
-        self._call("POST", "/open/ufile/copy", data={"pid": target_id, "file_id": node.id, "nodupli": "1"})
+        # No deadline: 115 may take long to copy a big folder before it answers.
+        self._call("POST", "/open/ufile/copy", data={"pid": target_id, "file_id": node.id, "nodupli": "1"},
+                   takes_long=True)
         return None  # 115 doesn't say the copy's id: the folder is listed again
 
     def _upload_node(self, folder_id: str, name: str, data: BinaryIO, size: int) -> _Node | None:

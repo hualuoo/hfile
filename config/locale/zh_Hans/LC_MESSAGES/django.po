@@ -11161,6 +11161,24 @@ msgstr "Google Drive 复制后返回的数据不对。"
 msgid "The folders are nested too deep to copy."
 msgstr "文件夹嵌套太深，复制不了。"
 
+#: apps/storages/drivers/google.py
+#, python-format
+msgid "It took longer than %(seconds)s second."
+msgid_plural "It took longer than %(seconds)s seconds."
+msgstr[0] "用时超过了 %(seconds)s 秒。"
+
+#: apps/storages/drivers/google.py
+#, python-format
+msgid ""
+"Copying the folder stopped after %(count)s item: %(error)s The incomplete "
+"copy is in the target folder: delete it, then copy again."
+msgid_plural ""
+"Copying the folder stopped after %(count)s items: %(error)s The incomplete "
+"copy is in the target folder: delete it, then copy again."
+msgstr[0] ""
+"文件夹只复制了 %(count)s 项就停下了：%(error)s目标文件夹里是没复制完的副本，"
+"请删掉它，再复制一次。"
+
 #: apps/storages/drivers/http.py
 #, python-format
 msgid "What %(service)s returned is too large."

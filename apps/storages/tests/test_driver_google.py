@@ -5,13 +5,14 @@ from __future__ import annotations
 import io
 import os
 import threading
+import time
 import unittest
 import urllib.parse
 import uuid
 from unittest import mock
 
 import httpx
-from apps.storages.drivers import filetypes, google
+from apps.storages.drivers import filetypes, google, http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -61,6 +62,19 @@ def drive_error(status: int, reason: str, message: str = "fake", headers=None) -
     return json_response({"error": {"code": status, "message": message,
                                     "errors": [{"domain": "global", "reason": reason, "message": message}]}},
                          status, headers)
+
+
+class Clock:
+    """google's `time` with a monotonic clock that moves only when a test moves it."""
+
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 class FakeMixin:
@@ -231,6 +245,15 @@ class DigitTests(unittest.TestCase):
         odd = httpx.Response(308, headers=[(b"range", "bytes=0-²".encode())])
         with self.assertRaises(BackendError):
             google.GoogleDriveDriver._persisted(odd)
+
+    def test_numbers_of_too_many_digits(self):
+        """A 308's Range of 5000 digits: int() raised a ValueError (it refuses more than 4300); an expires_in of 400:
+        float() raised OverflowError. A 500 either way; an error, and an hour (as when it isn't said), now."""
+        with self.assertRaises(BackendError):
+            google.GoogleDriveDriver._persisted(httpx.Response(308, headers={"range": "bytes=0-" + "9" * 5000}))
+        self.assertEqual(google.GoogleDriveDriver._persisted(httpx.Response(308, headers={"range": "bytes=0-99"})), 100)
+        self.assertEqual([google._lifetime({"expires_in": value}) for value in (10 ** 400, -1, "3599", None)],
+                         [3600.0, 3600.0, 3599.0, 3600.0])
 
 
 class ListingTests(Base):
@@ -860,6 +883,50 @@ class WriteTests(Base):
         for n, wait in enumerate(waits):  # 1, 2, 4 ... seconds, plus up to one at random
             self.assertTrue(2 ** n <= wait <= 2 ** n + 1, waits)
 
+    def test_a_folder_copy_stops_in_time(self):
+        """A folder is copied an item at a time, and a large one held a thread of the site's as long as that took: a
+        copy goes on copy_seconds (five minutes) at most, then stops with what it copied left in the target, and
+        the error says so. (A clock that moves 100 seconds a copy.)"""
+        for i in range(6):
+            self.put(f"/src/file{i}.txt", b"x")
+        self.d.mkdir("/dst")
+        clock = Clock()
+
+        def copying(request):
+            if request.method == "POST" and request.path.endswith("/copy"):
+                clock.now += 100
+            return None  # the fake's own answer
+
+        with mock.patch.object(google, "time", clock), self.fake.server.intercepting(copying), \
+                self.assertRaises(DriverError) as caught:
+            self.d.copy("/src", "/dst")
+        self.assertEqual(self.names("/dst/src"), ["file0.txt", "file1.txt", "file2.txt"])  # 300 seconds' worth
+        self.assertIn("3 项", caught.exception.message)
+        self.assertIn("300 秒", caught.exception.message)
+        self.assertIn("删掉", caught.exception.message)
+        self.assertEqual(self.names("/src"), [f"file{i}.txt" for i in range(6)])
+
+    def test_a_folder_copy_that_fails_says_what_it_left(self):
+        """A folder copy that failed part of the way left the copies it made, and only said what failed: copied
+        again, the name was taken."""
+        for i in range(4):
+            self.put(f"/src/file{i}.txt", b"x")
+        self.d.mkdir("/dst")
+        copies = []
+
+        def copying(request):
+            if request.method == "POST" and request.path.endswith("/copy"):
+                copies.append(request.path)
+                if len(copies) == 3:
+                    return drive_error(403, "insufficientFilePermissions", "Not this one.")
+            return None
+
+        with self.fake.server.intercepting(copying), self.assertRaises(DriverError) as caught:
+            self.d.copy("/src", "/dst")
+        self.assertEqual(len(self.names("/dst/src")), 2)
+        self.assertIn("2 项", caught.exception.message)
+        self.assertIn("Not this one.", caught.exception.message)
+
     def test_copy_into_a_shortcut_to_itself_ends(self):
         self.put("/a/x.txt", b"x")
         a = self.fake.child(self.base, "a")["id"]
@@ -1050,6 +1117,72 @@ class ErrorTests(Base):
                                 "outside_shortcuts"])
         secrets = {p.key for p in google.GoogleDriveDriver.params if p.secret}
         self.assertEqual(secrets, {"client_secret", "refresh_token"})
+
+    def slowly(self, start: bytes):
+        """An answer that begins with `start`, then sends a byte every 0.1 seconds for ten seconds, or until the test
+        ends (not with time.sleep(), which a later test may patch)."""
+        ended = threading.Event()
+        self.addCleanup(ended.set)
+
+        def body():
+            yield start
+            for _ in range(100):
+                if ended.wait(0.1):
+                    return
+                yield b" "
+        return Response(200, body(), {**JSON, "Transfer-Encoding": "chunked"})
+
+    def test_a_slow_answer(self):
+        """A call to Drive, and to its token endpoint, has http.CALL_SECONDS in all, its tries included: httpx only
+        limits each read, so an answer coming slowly but steadily held the call as long as it went on."""
+        for case, path in (("a listing", "/drive/v3/files"), ("a token", "/token")):
+            with self.subTest(case):
+                driver = self.new_driver(base_path=self.base_path)  # its first call asks for a token
+                answer = lambda request, path=path: self.slowly(b'{"files": [') if request.path == path else None
+                started = time.monotonic()
+                with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                        self.assertRaises(BackendError):
+                    driver.list("/")
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        self.d.list("/")  # the base folder is found
+        body = LongBody(b'{"files": []}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/drive/v3/files" else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_pages_that_go_round(self):
+        """A page token given before, or a page of nothing new (Drive ignoring the token), ends a listing with an
+        error: only a token given twice was noticed, after asking for it again; and a listing has at most max_pages
+        pages."""
+        self.d.list("/")  # the base folder is found
+
+        def item(name):
+            return {"id": "id-" + name, "name": name, "mimeType": "text/plain", "size": "1", "parents": [self.base]}
+
+        cases = (
+            ("the same token", lambda n: {"files": [item(f"{n}.txt")], "nextPageToken": "same"}),
+            ("the same page", lambda n: {"files": [item("a.txt"), item("b.txt")], "nextPageToken": f"t{n}"}),
+            ("no end", lambda n: {"files": [item(f"{n}.txt")], "nextPageToken": f"t{n}"}),
+        )
+        self.d.max_pages = 3
+        for case, page in cases:
+            asked = []
+
+            def answer(request, page=page, asked=asked):
+                if request.path != "/drive/v3/files":
+                    return None
+                asked.append(request.arg("pageToken"))
+                return json_response(page(len(asked)) if len(asked) < 50 else {"files": []})
+
+            with self.subTest(case), self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+                self.d.list("/")
+            self.assertEqual(len(asked), 3 if case == "no end" else 2, case)
 
     def test_a_long_download_error_isnt_read_whole(self):
         """The body of an error answer: its first 64 KiB, for the words in it (http.read_error()). It was read whole,

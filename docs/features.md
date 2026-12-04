@@ -90,8 +90,11 @@
       - 一个文件夹最多列出 100 万项，再多就报「这个文件夹的列表太大了」：服务器一直列不完时也停在这里，内存不会一直涨。
       - 没有直链。
       - 这个类型用 smbprotocol 库连接，测试里用的是模拟的 SMB 接口，另有一部分测试在 smbclient 自己的代码下面模拟网络，还没有连真实的 SMB 服务器（Windows、Samba、NAS）试过。
+    - OneDrive 和 SharePoint：
+      - 复制在 OneDrive、SharePoint 那边后台进行，本站最多等一分钟：还没做完时提示稍后刷新，做失败了会报错。
     - Google Drive：
       - Google 文档、表格、幻灯片、绘图和 Apps Script 项目没有文件本身，下载时导出成 docx、xlsx、pptx、pdf 和 json（Google 最多导出 10 MB）。列表里显示 Drive 里的名字加上这个扩展名（「计划」显示为「计划.docx」），不显示大小，路径里也是这个名字。
+      - 复制文件夹：Google Drive 不能整个复制文件夹，本站新建一个，再一项一项地复制里面的东西，最多复制 5 分钟。到时候还没复制完，或者中途出了错，就停下来：已经复制的留在目标文件夹里，提示复制了几项；删掉这个没复制完的文件夹再复制一次（很大的文件夹分几次复制）。
     - Yandex Disk：
       - 先在 Yandex OAuth（https://oauth.yandex.com/client/new）建一个应用：权限选 Yandex Disk REST API 的读写整个网盘，Redirect URI 填本站的授权回调地址。
       - 填它的客户端 ID 和密钥，点「授权」。

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import io
 import itertools
+import json
 import os
 import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import microsoft
+from apps.storages.drivers import http, microsoft
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -23,7 +25,7 @@ from apps.storages.drivers.base import (
     Unsupported,
 )
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_graph import OTHER_SITE_ID, SITE_ID, FakeGraph
 
 JSON = {"Content-Type": "application/json"}
@@ -139,6 +141,21 @@ class OneDriveAppTests(_FakeMixin, unittest.TestCase):
         self.assertEqual(check(good), {})
         self.assertIn("tenant", check({**good, "tenant": "common"}))
         self.assertIn("user", check({**good, "user": ""}))
+
+    def test_a_user_of_dots_only(self):
+        """A user of only dots passed: httpx made /users/../drive of it /drive, which only failed."""
+        check = microsoft.OneDriveAppDriver.validate_config
+        good = {"tenant": self.fake_tenant, "user": "alice@contoso.onmicrosoft.com"}
+        for user in (".", "..", "...", " .. "):
+            with self.subTest(user=user):
+                self.assertIn("user", check({**good, "user": user}))
+        self.assertEqual(check({**good, "user": "a.b"}), {})
+        d = self.make_driver(user="..")  # saved before
+        self.addCleanup(d.close)
+        self.fake.requests.clear()
+        with self.assertRaises(DriverError):
+            d.list("/")
+        self.assertFalse([path for _, path, _ in self.fake.requests if path.startswith("/v1.0/")])
 
 
 class RootContractTests(_FakeMixin, DriverContract, unittest.TestCase):
@@ -779,6 +796,21 @@ class GraphTests(_FakeMixin, unittest.TestCase):
             self.d.copy("/a.txt", "/dst")
         self.assertIn("后台", caught.exception.message)
 
+    def test_a_copy_is_waited_for_a_minute_at_most(self):
+        """copy() held a thread of the site's for up to five minutes an item while Graph copied, and a monitor that
+        answered slowly held it as long as it went on: it waits copy_timeout (a minute) in all, the polls included,
+        and says the copy goes on."""
+        self.assertEqual(microsoft.OneDriveDriver.copy_timeout, 60)
+        self.put("/a.txt", b"a")
+        self.d.mkdir("/dst")
+        self.d.copy_timeout = 0.5
+        answer = lambda request: self.slowly(b'{"status": ') if request.path.startswith("/monitor/") else None
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), self.assertRaises(BackendError) as caught:
+            self.d.copy("/a.txt", "/dst")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("后台", caught.exception.message)
+
     # -- search
 
     def test_search(self):
@@ -860,6 +892,96 @@ class GraphTests(_FakeMixin, unittest.TestCase):
         with self.fake.server.intercepting(answer), self.assertRaisesRegex(DriverError, "accessDenied"):
             self.d.download_url("/e.bin", filename="e.bin")
         self.assertLess(body.sent, LONG // 4)
+
+    # -- deadlines, limits and odd answers
+
+    def slowly(self, start: bytes):
+        """An answer that begins with `start`, then sends a byte every 0.1 seconds for ten seconds, or until the test
+        ends (not with time.sleep(), which a later test may patch)."""
+        ended = threading.Event()
+        self.addCleanup(ended.set)
+
+        def body():
+            yield start
+            for _ in range(100):
+                if ended.wait(0.1):
+                    return
+                yield b" "
+        return Response(200, body(), {**JSON, "Transfer-Encoding": "chunked"})
+
+    def test_a_slow_answer(self):
+        """A Graph call, and a token request, has http.CALL_SECONDS in all, its tries included: httpx only limits each
+        read, so an answer coming slowly but steadily held the call (and the admin waiting on 测试连接) as long as it
+        went on."""
+        for case, ending in (("a listing", "/children"), ("a token", "/token")):
+            with self.subTest(case):
+                d = self.make_driver()  # its first call asks for a token
+                self.addCleanup(d.close)
+                answer = lambda request, ending=ending: self.slowly(b'{"value": [') if request.path.endswith(ending) else None
+                started = time.monotonic()
+                with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                        self.assertRaises(BackendError):
+                    d.list("/")
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        body = LongBody(b'{"value": []}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path.endswith("/children") else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_pages_that_go_round(self):
+        """A nextLink given before, or a page of nothing new (Graph ignoring the link's skip token), ends a listing
+        with an error: only the very same link was noticed, after it had been asked for again; and a listing has at
+        most max_pages pages."""
+        def item(name):
+            return {"id": name, "name": name, "size": 1, "file": {}}
+
+        cases = (
+            ("the same link", lambda request, n: {"value": [item(f"{n}.txt")], "@odata.nextLink": request.server_url
+                                                  + request.path + "?$skiptoken=same"}),
+            ("the same page", lambda request, n: {"value": [item("a.txt"), item("b.txt")], "@odata.nextLink":
+                                                  request.server_url + request.path + f"?$skiptoken={n}"}),
+            ("no end", lambda request, n: {"value": [item(f"{n}.txt")], "@odata.nextLink": request.server_url
+                                           + request.path + f"?$skiptoken={n}"}),
+        )
+        self.d.max_pages = 3
+        for case, page in cases:
+            asked = []
+
+            def answer(request, page=page, asked=asked):
+                if not request.path.endswith("/children"):
+                    return None
+                asked.append(request.target)
+                return json_response(page(request, len(asked)) if len(asked) < 50 else {"value": []})
+
+            with self.subTest(case), self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+                self.d.list("/")
+            self.assertEqual(len(asked), 3 if case == "no end" else 2, case)
+
+    def test_odd_numbers_and_lists(self):
+        """An expires_in of 400 digits: float() raised OverflowError, a 500 (an hour, now, as when it isn't said); a
+        "value" that isn't a list: iterating it raised TypeError."""
+        self.assertEqual([microsoft._lifetime({"expires_in": value}) for value in (10 ** 400, -(10 ** 400), "4000", 0, None, 86401)],
+                         [3600.0, 3600.0, 4000.0, 3600.0, 3600.0, 3600.0])
+        d = self.make_driver()
+        self.addCleanup(d.close)
+
+        def answer(request):
+            if not request.path.endswith("/token"):
+                return None
+            given = json.loads(self.fake.handle(request).body)
+            return json_response({**given, "expires_in": 10 ** 400})
+
+        with self.fake.server.intercepting(answer):
+            self.assertEqual(d.list("/"), [])
+        answer = lambda request: json_response({"value": 5}) if request.path.endswith("/children") else None
+        with self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+            self.d.list("/")
 
 
 class SharePointTests(_FakeMixin, unittest.TestCase):
