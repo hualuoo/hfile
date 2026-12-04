@@ -7755,6 +7755,11 @@ msgstr "分享链接和发布页"
 
 #: apps/storages/drivers/_cloud.py
 #, python-format
+msgid "%(label)s can only have English letters, digits and symbols."
+msgstr "%(label)s只能有英文字母、数字和符号。"
+
+#: apps/storages/drivers/_cloud.py
+#, python-format
 msgid ""
 "%(service)s answered with an unexpected redirect (HTTP %(status_code)s); a "
 "proxy between the site and it may be at fault."
@@ -8164,8 +8169,8 @@ msgid ""
 "The answer from %(service)s couldn't be understood. Please try again later."
 msgstr "%(service)s 返回的数据看不懂，请稍后再试。"
 
-#: apps/storages/drivers/alipan_open.py apps/storages/drivers/cloudreve.py
-#: apps/storages/drivers/emby.py apps/storages/drivers/example.py
+#: apps/storages/drivers/_cloud.py apps/storages/drivers/alipan_open.py
+#: apps/storages/drivers/cloudreve.py apps/storages/drivers/emby.py
 #: apps/storages/drivers/febbox.py apps/storages/drivers/kodbox.py
 #: apps/storages/drivers/misskey.py apps/storages/drivers/open123.py
 #: apps/storages/drivers/teldrive.py apps/storages/drivers/yandex.py
@@ -10509,7 +10514,8 @@ msgstr "FTP 的文件名里不能有换行符。"
 msgid "The name has characters %(encoding)s can't represent."
 msgstr "名字里有 %(encoding)s 编码表示不了的字符。"
 
-#: apps/storages/drivers/ftp.py apps/storages/drivers/webdav.py
+#: apps/storages/drivers/_cloud.py apps/storages/drivers/ftp.py
+#: apps/storages/drivers/webdav.py
 msgid "This folder's listing is too large."
 msgstr "这个文件夹的列表太大了。"
 
@@ -11167,6 +11173,16 @@ msgstr "Google Drive 复制后返回的数据不对。"
 #: apps/storages/drivers/google.py
 msgid "The folders are nested too deep to copy."
 msgstr "文件夹嵌套太深，复制不了。"
+
+#: apps/storages/drivers/http.py
+#, python-format
+msgid "What %(service)s returned is too large."
+msgstr "%(service)s 返回的内容太大了。"
+
+#: apps/storages/drivers/http.py
+#, python-format
+msgid "%(service)s didn't finish answering in time. Please try again later."
+msgstr "%(service)s 没有及时回答完，请稍后再试。"
 
 #: apps/storages/drivers/http.py
 #, python-format

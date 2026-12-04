@@ -5,7 +5,8 @@ driver cites here (its URLs), with the versions of the service it was written fo
 
 Paths
     The storage root ("/") is the server's folder `base_path`: "/a/b" is base_path + "/a/b". The API takes paths as
-    they are, in the query or in the JSON body. A folder is listed `page_size` items a page, following "next".
+    they are, in the query or in the JSON body. A folder is listed `page_size` items a page, following "next", at
+    most `max_pages` pages; a "next" given before, or a page of nothing new, is an error (_cloud.Pages).
 
 Login
     An API token, made on the server's settings page, sent as "Authorization: Bearer <token>" with every call. It
@@ -14,7 +15,8 @@ Login
 Requests
     An error is {"error": {"code", "message"}} with its HTTP status (_error). A call the server throttles (429) is
     made again after the Retry-After it gives, `attempts` times in all; an upload isn't, as its data can't be sent
-    twice.
+    twice. A call has http.CALL_SECONDS in all, its tries included, and its answer is read up to http.ANSWER_BYTES
+    (http.fetch()); an upload has no deadline, as it takes as long as its bytes do.
 
 Changes
     mkdir: POST /folders, which makes the missing folders above. rename and move: POST /move; copy: POST /copy;
@@ -47,7 +49,10 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     origin,
@@ -103,6 +108,7 @@ class ExampleDriver(StorageDriver):
 
     # Tuning; the tests make them small.
     page_size: ClassVar[int] = 1000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: a million items at 1000 a page
     attempts: ClassVar[int] = 3
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
@@ -123,6 +129,8 @@ class ExampleDriver(StorageDriver):
         errors: dict[str, str] = {}
         if not origin(str(config.get("url") or "").strip())[0]:
             errors["url"] = gettext("The address should start with http:// or https://, like https://cloud.example.com.")
+        if (message := check_header(str(config.get("token") or "").strip(), gettext("API token"))):  # in a header
+            errors["token"] = message
         try:
             paths.clean(config.get("base_path") or "/")
         except InvalidPath as error:
@@ -138,10 +146,13 @@ class ExampleDriver(StorageDriver):
     def _call(self, method: str, api: str, *, params: Mapping[str, Any] | None = None, body: Any = None,
               content: Iterator[bytes] | None = None, headers: Mapping[str, str] | None = None, ok: int = 200) -> Any:
         """The JSON answer of an API call (None when it has no body); the DriverError of an error answer."""
+        # The whole call, its tries and waits included, by one deadline; but an upload takes as long as its bytes do.
+        ends = None if content is not None else time.monotonic() + http.CALL_SECONDS
         for attempt in range(1, self.attempts + 1):
             try:
-                response = self._http.request(method, self._root + api, params=params, json=body, content=content,
-                                              headers={"Authorization": f"Bearer {self._token}", **(headers or {})})
+                request = self._http.build_request(method, self._root + api, params=params, json=body, content=content,
+                                                   headers={"Authorization": f"Bearer {self._token}", **(headers or {})})
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             if response.status_code == 429 and content is None and attempt < self.attempts:
@@ -200,8 +211,9 @@ class ExampleDriver(StorageDriver):
 
     def list(self, path: str) -> list[Entry]:
         entries: list[Entry] = []
+        pages = Pages(SERVICE, self.max_pages)
         cursor = None
-        for _ in range(100_000):
+        while True:
             params = {"path": self._remote(path), "limit": self.page_size, **({"cursor": cursor} if cursor else {})}
             page = self._call("GET", "/children", params=params)
             items = page.get("items") if isinstance(page, dict) else None
@@ -214,7 +226,8 @@ class ExampleDriver(StorageDriver):
             cursor = page.get("next")
             if not isinstance(cursor, str) or not cursor:
                 return entries
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            # The next page, unless the server would go round without end: a cursor it gave before, a page of nothing new.
+            pages.next_page(cursor, [item.get("name") for item in items if isinstance(item, dict)])
 
     def stat(self, path: str) -> Entry:
         item = self._item(path)

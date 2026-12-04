@@ -5,9 +5,11 @@
 - RateLimiter: paces the calls of one driver (115 bans clients that call too often).
 - KeyedLocks: one lock per (folder, name), so that two requests can't both create a name on
   backends that allow duplicates (Google Drive, 115).
+- Pages: the pages of one listing, which a server can't make go on without end.
 - Streaming: exact-size upload bodies, and ReadStream from a streamed httpx response that also
   copes with a server that ignored the Range header.
-- Small helpers: names usable as path segments, timestamps, short backend messages, origins.
+- Small helpers: names usable as path segments, timestamps, numbers and JSON from a backend (None for what isn't one,
+  never an exception), short backend messages, origins.
 """
 
 from __future__ import annotations
@@ -15,12 +17,13 @@ from __future__ import annotations
 import contextlib
 import datetime
 import email.utils
+import json
 import logging
 import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, BinaryIO
 
 import httpx
@@ -32,6 +35,12 @@ from .base import AuthError, BackendError, DriverError, ReadStream
 
 #: Bytes per chunk when streaming a download to the site.
 CHUNK = 256 * 1024
+#: Pages: the pages of one listing asked for at most, as WebDAV's.
+MAX_PAGES = 1000
+#: The most digits a number from a backend has: 19 hold any signed 64-bit one (up to 2^63 - 1, a size of 8 EiB). A
+#: longer run of digits is no size, offset or id that a server means, and int() refuses one of more than 4300
+#: (ValueError).
+MAX_DIGITS = 19
 
 _INTEGER = re.compile(r"[+-]?[0-9]+")  # ASCII digits only: str.isdigit() also takes "²"
 
@@ -89,15 +98,17 @@ def short(text: Any, limit: int = 200) -> str:
 
 
 def as_int(value: Any) -> int | None:
-    """An int from a JSON number or digit string; None otherwise."""
+    """An int from a JSON number or digit string; None otherwise, and for more than MAX_DIGITS digits."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    if isinstance(value, str) and _INTEGER.fullmatch(value.strip()):
-        return int(value.strip())
+    if isinstance(value, str):
+        text = value.strip()
+        if _INTEGER.fullmatch(text) and len(text.lstrip("+-")) <= MAX_DIGITS:
+            return int(text)
     return None
 
 
@@ -114,10 +125,31 @@ def origin(url: str | httpx.URL) -> tuple[str, str, int]:
     return parsed.scheme, parsed.host, port
 
 
+def check_header(value: Any, label: str) -> str | None:
+    """validate_config()'s check of a setting that goes in a request header (a token, an API key, a password): the
+    form's message, naming it by `label`, when it has anything but printable ASCII, which httpx can't send (every
+    request would fail with UnicodeEncodeError, a 500); None when it is all right, or empty."""
+    text = str(value or "")
+    if text.isascii() and text.isprintable():
+        return None
+    return _("%(label)s can only have English letters, digits and symbols.") % {"label": label}
+
+
 def json_or_none(response: httpx.Response) -> Any:
+    """The JSON of an answer that has been read; None when it isn't JSON, or nests so deeply that json gives up
+    (RecursionError: 40 KB of [[[...]]] do it)."""
     try:
         return response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
+        return None
+
+
+def parse_json(text: str | bytes, **options: Any) -> Any:
+    """json.loads(text, **options) for JSON that isn't an answer's body (a header's, a part of a body), with None for
+    what json_or_none() takes as none."""
+    try:
+        return json.loads(text, **options)
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError too
         return None
 
 
@@ -298,6 +330,36 @@ class RateLimiter:
             time.sleep(start - now)
 
 
+# --- listings ---------------------------------------------------------------------------------------
+
+class Pages:
+    """The pages of one listing, asked for one after another, which a server can't make go on without end.
+
+    After each page that says there is more, next_page() is given what asks for the next one (a cursor, an offset, a
+    page number: a str or an int) and the keys of the page's items (their ids or names; what isn't a str or an int is
+    left out). BackendError when the cursor was given before (the server goes round), when the page had items and
+    none of them new (the server gives the same page again, ignoring the cursor), and when `most` pages were asked for
+    already. An empty page with more after it isn't one of these: some APIs give such pages.
+    """
+
+    def __init__(self, service: str, most: int = MAX_PAGES):
+        self._service = service
+        self._most = most
+        self._asked = 1  # the first page
+        self._cursors: set[Any] = set()
+        self._keys: set[Any] = set()
+
+    def next_page(self, cursor: Any, keys: Iterable[Any]) -> None:
+        keys = {key for key in keys if isinstance(key, (str, int))}
+        if cursor in self._cursors or (keys and keys <= self._keys):
+            raise BackendError(_("The file list from %(service)s never ends. Please try again later.") % {"service": self._service})
+        if self._asked >= self._most:
+            raise BackendError(_("This folder's listing is too large."))
+        self._cursors.add(cursor)
+        self._keys |= keys
+        self._asked += 1
+
+
 # --- streaming --------------------------------------------------------------------------------------
 
 def read_exact(data: BinaryIO, size: int) -> bytes:
@@ -384,8 +446,7 @@ def response_stream(response: httpx.Response, *, offset: int, length: int | None
     skip = 0
     if response.status_code == 206:
         content_range = response.headers.get("content-range", "")
-        start = content_range.partition(" ")[2].partition("-")[0]
-        if not (start.isascii() and start.isdigit()) or int(start) != offset:  # isdigit() takes "²" (STOR-17)
+        if _digits(content_range.partition(" ")[2].partition("-")[0]) != offset:
             response.close()
             raise BackendError(_("%(service)s returned the wrong range of the file.") % {"service": service})
     elif response.status_code == 200:
@@ -429,7 +490,13 @@ def _served_total(response: httpx.Response) -> int | None:
         value = response.headers.get("content-range", "").rpartition("/")[2].strip()
     else:
         value = response.headers.get("content-length", "").strip()
-    return int(value) if value.isascii() and value.isdigit() else None
+    return _digits(value)
+
+
+def _digits(text: str) -> int | None:
+    """The number a header writes in ASCII digits (isdigit() takes "²", which int() refuses: STOR-17); None for
+    anything else, and for more than MAX_DIGITS digits."""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= MAX_DIGITS else None
 
 
 def range_header(offset: int, length: int | None, total: int | None) -> str | None:

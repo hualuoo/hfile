@@ -215,6 +215,16 @@ class IdDriverTests(unittest.TestCase):
         self.assertTrue(entries["x"].is_dir)
         self.assertEqual(sorted(["12", "²", "3"], key=_ids.id_key), ["3", "12", "²"])
 
+    def test_ids_of_many_digits(self):
+        """Ordered by value however many digits they have: int() refused more than 4300 (ValueError), and a listing
+        with such an id failed (a 500 at the site)."""
+        huge, larger = "9" * 5000, "1" + "0" * 5000
+        self.assertEqual(sorted([larger, "x", huge, "12", "²", "3", "0"], key=_ids.id_key), ["0", "3", "12", huge, larger, "x", "²"])
+        self.assertEqual(_ids.id_key("0012"), _ids.id_key("12"))
+        when = datetime.datetime.now(datetime.timezone.utc)
+        low, high = Node(huge, "a.txt", False, 1, when), Node(larger, "a.txt", False, 2, when)
+        self.assertEqual(_ids.make_listing("0", [high, low], 0.0).by_name["a.txt"], high)  # of the same time: the larger id
+
     def test_writing_over_a_file_leaves_one_of_that_name(self):
         self.put("/a.txt", b"1")
         self.put("/a.txt", b"22")  # the backend names the new one a(1).txt: deleted the old one, renamed back

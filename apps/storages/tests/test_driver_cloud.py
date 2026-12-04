@@ -29,6 +29,24 @@ class SmallHelperTests(unittest.TestCase):
         for value in ["²", "--5", "1.5", "", "x", True, None, 4.5]:
             self.assertIsNone(_cloud.as_int(value), repr(value))
 
+    def test_as_int_of_too_many_digits(self):
+        """More digits than a 64-bit number has are no number: int() refused more than 4300 of them (ValueError, not
+        the storage's error), a 500 at the site."""
+        self.assertEqual(_cloud.as_int("9" * 19), int("9" * 19))
+        self.assertEqual(_cloud.as_int("-" + "9" * 19), -int("9" * 19))
+        for value in ["9" * 20, "1" * 5000, " +" + "1" * 5000]:
+            self.assertIsNone(_cloud.as_int(value), value[:30])
+
+    def test_check_header(self):
+        """A setting sent in a request header: httpx sends printable ASCII only (UnicodeEncodeError, a 500 at every
+        request)."""
+        for value in ["abc-123_.~+/=", "with space", "", None]:
+            self.assertIsNone(_cloud.check_header(value, "令牌"), repr(value))
+        for value in ["令牌", "ｔｏｋｅｎ", "tab\there", "line\n", "\x7f"]:
+            message = _cloud.check_header(value, "令牌")
+            self.assertIsNotNone(message, repr(value))
+            self.assertIn("令牌", message)
+
     def test_parse_time(self):
         utc = datetime.timezone.utc
         self.assertEqual(_cloud.parse_time("2024-01-02T03:04:05Z"), datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=utc))
@@ -211,6 +229,90 @@ class DigitTests(unittest.TestCase):
         with self.assertRaises(BackendError):
             _cloud.response_stream(odd, offset=0, length=None, total=10, service="X")
 
+    def test_numbers_with_too_many_digits(self):
+        """A Content-Range (h11 checks Content-Length's digits only) with more than 4300 digits: int() raised
+        ValueError, a 500 at the site. Such a start is the wrong range; a total of more digits than a 64-bit number has
+        isn't one, as when there is none."""
+        long = "1" * 5000
+        with self.assertRaises(BackendError):
+            answer = httpx.Response(206, headers={"content-range": f"bytes {long}-0/10"}, content=b"x")
+            _cloud.response_stream(answer, offset=0, length=1, total=10, service="X")
+        for headers, status in (({"content-range": f"bytes 0-0/{long}"}, 206), ({"content-length": long}, 200),
+                                ({"content-range": "bytes 0-0/" + "9" * 20}, 206)):
+            with self.subTest(headers=str(headers)[:40]):
+                answer = httpx.Response(status, headers=headers, stream=httpx.ByteStream(b"x"))  # not read yet
+                stream = _cloud.response_stream(answer, offset=0, length=1, total=10, service="X")
+                self.assertEqual((stream.total, stream.read()), (10, b"x"))
+        answer = httpx.Response(206, headers={"content-range": "bytes 0-0/" + "9" * 19}, content=b"x")
+        self.assertEqual(_cloud.response_stream(answer, offset=0, length=1, total=10, service="X").total, int("9" * 19))
+
+
+class JsonTests(unittest.TestCase):
+    """JSON from a server: what isn't JSON is None. So is JSON nested so deeply that json gives up (RecursionError,
+    which nothing turned into the storage's error: a 500 at the site); 40 KB of it are enough."""
+
+    DEEP = b"[" * 20000 + b"]" * 20000
+
+    def test_json_or_none(self):
+        def answer(body):
+            return httpx.Response(200, content=body, headers={"Content-Type": "application/json"})
+
+        self.assertEqual(_cloud.json_or_none(answer(b'{"a": [1]}')), {"a": [1]})
+        for body in (b"", b"<html>", b"\xff", self.DEEP):
+            self.assertIsNone(_cloud.json_or_none(answer(body)), body[:10])
+
+    def test_parse_json(self):
+        self.assertEqual(_cloud.parse_json('{"a": 1}'), {"a": 1})
+        self.assertEqual(_cloud.parse_json(b'["\xe4\xb8\xad"]'), ["中"])
+        self.assertEqual(_cloud.parse_json('{"a": "b\nc"}', strict=False), {"a": "b\nc"})  # json.loads' options
+        for text in ("", "nope", b"\xff\xfe\xfd", '{"a": "b\nc"}', self.DEEP, self.DEEP.decode()):
+            self.assertIsNone(_cloud.parse_json(text), text[:10])
+
+
+class PagesTests(unittest.TestCase):
+    """_cloud.Pages: the pages of one listing, which a server can't make go on without end."""
+
+    def test_a_listing_of_several_pages(self):
+        pages = _cloud.Pages("测试")
+        for n in range(5):
+            pages.next_page(f"cursor-{n}", [f"{n}-a", f"{n}-b"])
+        pages.next_page("cursor-5", [])  # an empty page, with more after it: no harm
+        pages.next_page("cursor-6", ["4-b", "6-a"])  # some of them again (the folder changed meanwhile), and new ones
+
+    def test_a_cursor_given_before(self):
+        pages = _cloud.Pages("测试")
+        pages.next_page("a", [1])
+        pages.next_page("b", [2])
+        with self.assertRaises(BackendError) as caught:
+            pages.next_page("a", [3])
+        self.assertIn("测试", caught.exception.message)
+
+    def test_a_page_of_nothing_new(self):
+        """A server that ignores the cursor (or an offset) gives the first page again and again."""
+        pages = _cloud.Pages("测试")
+        pages.next_page(100, ["a", "b"])
+        with self.assertRaises(BackendError):
+            pages.next_page(200, ["b", "a"])
+
+    def test_at_most_so_many_pages(self):
+        pages = _cloud.Pages("测试", 3)
+        pages.next_page(1, ["a"])
+        pages.next_page(2, ["b"])  # three pages asked for
+        with self.assertRaises(BackendError):
+            pages.next_page(3, ["c"])
+        pages = _cloud.Pages("测试")  # 1000 pages, as WebDAV's listings
+        for n in range(1, 1000):
+            pages.next_page(n, [n])
+        with self.assertRaises(BackendError):
+            pages.next_page(1000, [1000])
+
+    def test_keys_that_arent_names_or_ids(self):
+        """Keys straight from a server's JSON: what isn't a str or an int (a list, can't go in a set) is left out."""
+        pages = _cloud.Pages("测试")
+        pages.next_page("a", [["x"], {"y": 1}, None, "z"])
+        with self.assertRaises(BackendError):
+            pages.next_page("b", [["x"], "z"])
+
 
 class ResponseStreamTests(unittest.TestCase):
     @classmethod
@@ -386,6 +488,128 @@ class ReadErrorTests(unittest.TestCase):
             answer = self.read_error(client, "/slow")
         self.assertLess(time.monotonic() - started, 5)
         self.assertTrue(answer.content.startswith(self.WORDS))
+
+
+class FetchTests(unittest.TestCase):
+    """http.fetch(): the answer of an API call, read whole by a deadline and up to a limit. httpx only limits each read
+    (and the drivers read whole answers however long): a server that answered slowly but steadily held the call as
+    long as it liked, and one that answered without end filled the memory."""
+
+    WORDS = b'{"items": [], "next": null}'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.asked = []
+        cls.released = threading.Event()
+
+        def slow():  # a little every 0.1 s, for 10 s
+            yield b"["
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        def handle(request):
+            cls.asked.append(request.path)
+            if request.path == "/slow":
+                return Response(200, slow(), {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+            if request.path == "/silent":  # no answer until the test is over
+                cls.released.wait(10)
+                return Response(204)
+            if request.path == "/gzip":
+                return Response(200, gzip.compress(cls.WORDS), {"Content-Type": "application/json", "Content-Encoding": "gzip"})
+            return Response(200, cls.WORDS, {"Content-Type": "application/json", "X-Page": "1"})
+
+        cls.server = FakeServer(handle).start()
+        cls.addClassCleanup(cls.server.close)
+        cls.addClassCleanup(cls.released.set)  # first: the server waits for the request still waiting
+        cls.client = http.client()
+        cls.addClassCleanup(cls.client.close)
+
+    def setUp(self):
+        del self.asked[:]
+
+    def fetch(self, path, **kwargs):
+        return http.fetch(self.client, self.client.build_request("GET", self.server.url + path), service="测试", **kwargs)
+
+    def test_the_answer(self):
+        """Read whole and closed, its connection used again; json(), text and json_or_none() work on it."""
+        before = self.server.connections
+        with http.client() as client:
+            for _ in range(3):
+                answer = http.fetch(client, client.build_request("GET", self.server.url + "/items"), service="测试")
+                self.assertEqual((answer.status_code, answer.json(), answer.headers["x-page"]), (200, {"items": [], "next": None}, "1"))
+                self.assertEqual(answer.text, self.WORDS.decode())
+                self.assertEqual(_cloud.json_or_none(answer), {"items": [], "next": None})
+                self.assertEqual(answer.url, self.server.url + "/items")
+        self.assertEqual(self.server.connections - before, 1)
+
+    def test_a_compressed_answer(self):
+        answer = self.fetch("/gzip")
+        self.assertEqual(answer.json(), {"items": [], "next": None})
+        self.assertNotIn("content-encoding", answer.headers)
+
+    def test_a_slow_answer(self):
+        started = time.monotonic()
+        with self.assertRaises(BackendError) as caught:
+            self.fetch("/slow", ends=time.monotonic() + 0.5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("测试", caught.exception.message)
+
+    def test_no_answer(self):
+        """Each wait of a try (connecting, each read) is at most the time left: the deadline, not httpx's timeout."""
+        started = time.monotonic()
+        with self.assertRaises(BackendError):
+            self.fetch("/silent", ends=time.monotonic() + 0.3)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_deadline_by_default(self):
+        with mock.patch.object(http, "CALL_SECONDS", 0.5), self.assertRaises(BackendError):
+            self.fetch("/slow")
+
+    def test_a_deadline_gone_by(self):
+        """No try starts after the deadline: a driver's tries share one."""
+        with self.assertRaises(BackendError):
+            self.fetch("/items", ends=time.monotonic() - 1)
+        self.assertEqual(self.asked, [])
+
+    def test_no_deadline(self):
+        request = self.client.build_request("GET", self.server.url + "/items")
+        before = dict(request.extensions["timeout"])
+        self.assertEqual(http.fetch(self.client, request, service="测试", ends=None).json(), {"items": [], "next": None})
+        self.assertEqual(request.extensions["timeout"], before)
+
+    def test_timeouts_of_a_try(self):
+        """At most the time left, and no longer than the request's own."""
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"])
+            return httpx.Response(200, json={})
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            http.fetch(client, client.build_request("GET", "http://storage.test/", timeout=60), service="测试",
+                       ends=time.monotonic() + 5)
+            http.fetch(client, client.build_request("GET", "http://storage.test/", timeout=httpx.Timeout(1, connect=8)),
+                       service="测试", ends=time.monotonic() + 5)
+        self.assertTrue(all(4 < value <= 5 for value in seen[0].values()), seen[0])
+        self.assertEqual({key: value for key, value in seen[1].items() if key != "connect"}, {"read": 1, "write": 1, "pool": 1})
+        self.assertTrue(4 < seen[1]["connect"] <= 5, seen[1])
+
+    def test_a_long_answer(self):
+        body = LongBody(self.WORDS)
+        with self.server.intercepting(lambda request: Response(200, body, {"Content-Type": "application/json"}, length=LONG)):
+            with self.assertRaises(BackendError) as caught:
+                self.fetch("/long", limit=64 * 1024)
+            self.assertIn("测试", caught.exception.message)
+            self.assertLess(body.sent, LONG // 4)
+            with mock.patch.object(http, "ANSWER_BYTES", 64 * 1024), self.assertRaises(BackendError):
+                self.fetch("/long")
+        self.assertEqual(self.fetch("/items", limit=len(self.WORDS)).json(), {"items": [], "next": None})
+
+    def test_other_failures_are_httpxs(self):
+        """For the driver to tell the user (transport_error()), or try again."""
+        with self.assertRaises(httpx.ConnectError):
+            http.fetch(self.client, self.client.build_request("GET", "http://127.0.0.1:1/"), service="测试")
 
 
 if __name__ == "__main__":

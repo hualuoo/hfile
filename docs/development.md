@@ -113,7 +113,7 @@ SQLite 上可以加 `--parallel` 并行跑，快得多。要有 `requirements-de
 
 每种存储源是 `apps/storages/drivers/` 里的一个驱动类，继承 `base.py` 的 `StorageDriver`。驱动只管和后端打交道：网站用干净的存储路径调用它（`/` 是存储源的根，见 `base.py` 开头的说明），用户、权限、过滤规则、目录密码和链接都由网站管。驱动只用标准库和 `requirements.txt` 里的包。
 
-`apps/storages/drivers/example.py` 是一个写全了的示例，新写驱动时从复制它开始。它对着一个虚构的「示例网盘」，接口由测试用的假服务器 `apps/storages/tests/fake_example.py` 定义（那里开头的说明就当作服务的官方文档）。示例里有基路径、令牌、翻页、限流以后再试、把错误换成异常、按范围读、下载链接、流式上传、新建文件夹、删除、重命名、移动和复制，测试在 `apps/storages/tests/test_driver_example.py`。它不在 `DRIVERS` 里，新建存储源时选不到。
+`apps/storages/drivers/example.py` 是一个写全了的示例，新写驱动时从复制它开始。它对着一个虚构的「示例网盘」，接口由测试用的假服务器 `apps/storages/tests/fake_example.py` 定义（那里开头的说明就当作服务的官方文档）。示例里有基路径、令牌、翻页、接口调用的期限和回答的上限、限流以后再试、把错误换成异常、按范围读、下载链接、流式上传、新建文件夹、删除、重命名、移动和复制，测试在 `apps/storages/tests/test_driver_example.py`。它不在 `DRIVERS` 里，新建存储源时选不到。
 
 ### 要加的文件
 
@@ -210,6 +210,7 @@ SQLite 上可以加 `--parallel` 并行跑，快得多。要有 `requirements-de
 - 凭据标 `secret=True`：令牌、密码、Cookie、密钥，和跟令牌一起保存的有效期。这样的参数加密保存，表单上不再显示。
 - 存储源的根是后端里的一个文件夹时，参数叫 `base_path`（`kind="path"`）。
 - 几个参数之间的规则和格式写在 `validate_config()` 里，回答 `{参数: 消息}`。
+- 要放进请求头的参数（令牌、API 密钥、放在头里的密码）在 `validate_config()` 里用 `_cloud.check_header(值, 名字)` 查，它在值里有可打印的 ASCII 以外的字符时回答表单上的消息：httpx 只发得了 ASCII，打错一个全角字母，每个请求都会 500（`UnicodeEncodeError`）。
 
 **出错**
 
@@ -223,6 +224,7 @@ SQLite 上可以加 `--parallel` 并行跑，快得多。要有 `requirements-de
   - 别的：`DriverError`。
 - 把后端的错误码对应到这些异常上，消息里说清楚该怎么办。
 - 别的异常都算程序的错误：回答 500，记下 traceback。
+- 后端的回答不正常时也只能抛上面这些异常。回答里的数用 `_cloud.as_int()` 读：JSON 的数或者数字串，别的是 `None`，超过 19 位（`_cloud.MAX_DIGITS`）的数字串也是；不要直接 `int()`，它不收超过 4300 位的数字，抛 `ValueError`。JSON 用 `_cloud.json_or_none(回答)` 读，不是回答的正文的（一个头、正文的一部分）用 `_cloud.parse_json(文字)`：不是 JSON 的是 `None`，嵌套得很深的也是；不要直接 `response.json()`、`json.loads()`，它们遇到 40 KB 的 `[[[…]]]` 就抛 `RecursionError`。
 - httpx 的错误用 `_cloud.transport_error()` 换成 `BackendError`。它不带请求的地址，因为地址里可能有令牌。
 
 **消息**
@@ -243,8 +245,15 @@ SQLite 上可以加 `--parallel` 并行跑，快得多。要有 `requirements-de
 - HTTP 客户端只用 `http.client()` 建：它用系统的 CA 证书，有超时和 HFile 的 User-Agent。
 - 它默认不跟随跳转。要跟随时，不能把凭据带到别的主机。
 - 要去管理员填的地址、又要跟随跳转的驱动（目录列表、URL 树、ImgBed）用 `http.client(guard=True)`，每个请求带 `extensions=http.configured(填的地址)`：填的地址在互联网上时，跳转和名字都不能把请求引到本站所在的网络里，拒绝时是 `http.InsideNetwork`（一个 `DriverError`），什么都不发过去；填的地址本身在局域网里时不限制。
+- 要读完整个回答的接口调用用 `http.fetch(client, request, service=SERVICE)` 发：总共最多 `http.CALL_SECONDS`（60 秒），回答最多读 `http.ANSWER_BYTES`（32 MiB），返回读好的回答（不管状态码是什么），`json()`、`text`、`_cloud.json_or_none()` 照常用。httpx 的超时只管每一次读写，服务器慢慢地一直回答时，一次调用（还有等着「测试连接」的管理员）要等多久都行；`client.request()` 和 `response.read()` 回答多长就读多长。
+  - 超过期限、回答太长时它报 `BackendError`。别的错误照旧是 httpx 的异常，用 `_cloud.transport_error()` 换掉，或者再试一次。
+  - 会再试的驱动在第一次之前算好 `ends = time.monotonic() + http.CALL_SECONDS`，每一次都传这个 `ends`：期限是整个调用的，过了它不再发；等限流的时间也算在里面。
+  - 上传的正文、后端本来就要做很久的调用（合并分片、在后台复制）传 `ends=None`：没有总期限，只有每次读写的 60 秒。
+  - 一次回答整个文件夹的列表可能超过 32 MiB 时，传更大的 `limit`。
+  - 下载不用它：照下面的「下载」流式地读，文件多大都行。
 - 不要正文的回答用 `http.drain()` 关掉，错误的、写操作的、HEAD 的都是：短的读完，连接还能再用；长的不读。流式的回答没读到结尾就 `close()`，httpx 连连接一起关掉，没有正文的 204 和 HEAD 也是这样。已经读过的回答，`drain()` 只关。
 - 流式请求的错误回答，要看里面说了什么（错误的 JSON）的，用 `http.read_error()` 读：只读前 64 KiB，最多 10 秒，返回一个读好的回答，`json()`、`text` 照常用。不要 `response.read()`：服务器或者中间的代理回多长，就读多少进内存。
+- 一页一页地列文件夹时用 `_cloud.Pages(SERVICE)`：每次要下一页之前，把要下一页的游标（或者偏移、页码）和这一页各项的 id 或名字交给 `pages.next_page(游标, ids)`。游标以前给过、这一页有东西却没有一样是新的（服务器不管游标，总回同一页）、已经要了 `_cloud.MAX_PAGES`（1000）页时，它报 `BackendError`：服务器一直说「还有」时，一次列表不会发上万个请求。每页的项很少的，可以多给几页：`Pages(SERVICE, 页数)`。
 
 **下载**
 
@@ -302,6 +311,7 @@ SQLite 上可以加 `--parallel` 并行跑，快得多。要有 `requirements-de
 - 契约以外，再测这种后端特有的：
   - 令牌的刷新和保存（`on_update`）；
   - 翻页、错误码、限流；
+  - 接口调用的期限和回答的上限：假服务器慢慢地回答、回答得太长（`fake.server.intercepting()`），测试里把 `http.CALL_SECONDS`、`http.ANSWER_BYTES` 改小；
   - 每一种上传的做法：秒传、一次传完、分块；
   - 登录用的辅助按钮；
   - `validate_config()`；

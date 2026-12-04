@@ -88,9 +88,13 @@ class Node:
     modified: datetime.datetime | None
 
 
-def id_key(value: str) -> tuple[int, int | str]:
-    """Orders ids: numbers by value, before anything else. Not "²", which isdigit() takes (STOR-17)."""
-    return (0, int(value)) if value.isascii() and value.isdigit() else (1, value)
+def id_key(value: str) -> tuple[int, int, str] | tuple[int, str]:
+    """Orders ids: numbers by value, before anything else. Not "²", which isdigit() takes (STOR-17). A number is
+    compared by its digits, the longer the larger, not by int(): that refuses more than 4300 of them (ValueError)."""
+    if value.isascii() and value.isdigit():
+        digits = value.lstrip("0") or "0"
+        return 0, len(digits), digits
+    return 1, value
 
 
 def rank(node: Node) -> tuple:
