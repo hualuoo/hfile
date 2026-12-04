@@ -623,16 +623,22 @@ class HungServerTests(unittest.TestCase):
         self.assertQuick(started)
 
     def test_what_keeps_coming_is_not_cut_off(self):
-        self.wire.share.put("movie.mp4", bytes(3 * 1024 * 1024))
+        chunk = 128 * 1024
+        self.enterContext(mock.patch("apps.storages.drivers.smb.CHUNK", chunk))
+        payload = bytes(24 * chunk)
+        self.wire.share.put("movie.mp4", payload)
         for number in range(50):
             self.wire.share.put(f"many\\{number}.txt", b"")
-        d = self.new_driver(listing_batch=10)
-        self.wire.pause = 0.1  # each answer: the reads and writes of a megabyte take longer than call_timeout in all
-        self.assertEqual(len(d.open("/movie.mp4").read()), 3 * 1024 * 1024)
-        d.write("/copy.mp4", io.BytesIO(bytes(3 * 1024 * 1024)), 3 * 1024 * 1024)
-        self.assertEqual(len(self.wire.share.get("copy.mp4").data), 3 * 1024 * 1024)
-        self.wire.pause = 0.01  # each entry: 10 of them a part
+        d = self.new_driver(call_timeout=1.0, listing_batch=5)
+        cut_off = self.enterContext(mock.patch.object(d, "_cut_off", wraps=d._cut_off))
+        # Each transfer takes at least 24 replies. Even the final rename takes only three replies in one call.
+        self.wire.pause = 0.05
+        self.assertEqual(d.open("/movie.mp4").read(), payload)
+        d.write("/copy.mp4", io.BytesIO(payload), len(payload))
+        self.assertEqual(self.wire.share.get("copy.mp4").data, payload)
+        self.wire.pause = 0.025  # 50 entries take over a second, five at a time
         self.assertEqual(len(d.list("/many")), 50)
+        cut_off.assert_not_called()
         self.assertEqual(len(self.wire.logons), 1)
 
 
