@@ -26,10 +26,10 @@ from apps.storages.drivers.base import (
     NotADirectory,
     NotFound,
 )
-from apps.storages.drivers.cf_imgbed import FORBIDDEN, ImgBedDriver
+from apps.storages.drivers.cf_imgbed import FORBIDDEN, ImgBedDriver, _routable
 from apps.storages.tests.contract import UNUSUAL_NAMES, DriverContract
 from apps.storages.tests.fake_cf_imgbed import NAME_UNSAFE, FakeImgBed
-from apps.storages.tests.fake_cloud_http import FakeServer, Response
+from apps.storages.tests.fake_cloud_http import FakeServer, Response, json_response
 
 KIB = 1024
 ALL = ("list", "upload", "delete", "manage")
@@ -524,6 +524,23 @@ class ImgBedTests(FakeMixin, unittest.TestCase):
             self.assertNotIsInstance(caught.exception, (NotFound, BackendError))
         self.assertEqual(self.fake.ids(), ["base/v1..v2/notes.txt"])
 
+    def test_routable_file_ids(self):
+        self.assertTrue(_routable("archive/photos/image.jpg"))
+        for segment in ("", ".", ".."):
+            with self.subTest(segment):
+                self.assertFalse(_routable("/".join(("archive", segment, "image.jpg"))))
+
+    def test_unroutable_ids_are_not_sent_for_changes(self):
+        self.fake.put("base/archive//photo.jpg", b"photo")
+        driver = self.new_driver()
+        with mock.patch.object(driver, "_delete") as remove, mock.patch.object(driver, "_rename") as rename:
+            with self.assertRaises(DriverError):
+                driver.delete("/archive")
+            with self.assertRaises(DriverError):
+                driver.rename("/archive", "renamed")
+        remove.assert_not_called()
+        rename.assert_not_called()
+
     def test_a_folder_rename_that_finds_no_file(self):
         """The index lists a folder whose files aren't below its id (as when it lags behind a change): an error, not a
         rename that moved nothing."""
@@ -667,6 +684,25 @@ class ImgBedTests(FakeMixin, unittest.TestCase):
         with mock.patch.object(d._http, "send", return_value=response):
             with self.assertRaises(BackendError):
                 d.list("/")
+
+    def test_upload_urls_and_headers_that_cant_be_sent(self):
+        """ImgBed's answer names the URL and headers of a direct upload to Hugging Face: one httpx can't send (not a
+        URL, a header that isn't ASCII) is an answer that couldn't be understood, not a 500."""
+        d = self.new_driver(channel="huggingface")
+        data = os.urandom(700 * KIB)
+        for action in ({"href": "http://[::1", "header": {}},
+                       {"href": self.fake.hf.url + "/lfs/abc", "header": {"X-Upload-Check": "café"}},
+                       {"href": self.fake.hf.url + "/lfs/abc", "header": {"X-Prüfung": "1"}}):
+            def answer(req, action=action):
+                if req.path != "/upload/huggingface/getUploadUrl":
+                    return None
+                return json_response({"success": True, "fullId": "base/hf.bin", "filePath": "hf.bin", "needsLfs": True,
+                                      "alreadyExists": False, "uploadAction": action})
+
+            with self.subTest(action=action), self.fake.server.intercepting(answer):
+                with self.assertRaises(BackendError):
+                    self.put(d, "/hf.bin", data)
+        self.assertEqual(self.fake.hf_calls, [])
 
     # -- settings
 

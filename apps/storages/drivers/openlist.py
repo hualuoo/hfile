@@ -19,9 +19,11 @@ Login
     verification, 429 once the server locks logins from this site's address after 5 failures (for 5 minutes,
     which AList starts again at every attempt). A refusal is remembered for `login_refusal_ttl` seconds,
     longer than that lock, so that a wrong password doesn't keep it on. Or a fixed `token`, the one in the
-    server's settings: it doesn't expire, and a refusal is an AuthError. Without either, the server's guest
-    account is used. `folder_password` is sent with every request, for folders the server protects with a
-    password (its "meta" passwords).
+    server's settings: it doesn't expire, and a refusal is an AuthError; printable ASCII, as it goes in a header.
+    Without either, the server's guest account is used. `folder_password` is sent with every request, for
+    folders the server protects with a password (its "meta" passwords): in the JSON, and for uploads in the
+    Password header as UTF-8 bytes, which the server compares as they came (OpenList takes any password, and
+    httpx would refuse a header text that isn't ASCII).
 
 Requests
     Answers: {"code": 200, "message": "success", "data": ...}; another code is an error, whatever the
@@ -44,15 +46,19 @@ Downloads
     again, in case the account's base path changed.
 
 Uploads
-    PUT /api/fs/put with the file as the body, its path in the File-Path header (percent-encoded), "Overwrite:
-    true" and the type guessed from the name (OpenList guesses one only when there is no Content-Type). The
-    server answers once its own storage has the file; for a cloud drive it first buffers the whole upload
-    (115, 123, Aliyun, Baidu, ...), so the answer may come long after the last byte: it is waited for
-    `upload_wait` seconds, and `upload_wait_per_mib` more for each MiB.
+    PUT /api/fs/put with the file as the body, its path in the File-Path header (percent-encoded) and the type
+    guessed from the name (OpenList guesses one only when there is no Content-Type). "Overwrite: true" only for the
+    file the folder's listing has, which the site's stat() finds too, so that it asked before replacing it (with
+    删除); else "Overwrite: false", and the server refuses a name its storage finds taken (AlreadyExists): one that
+    ignores case finds "a.txt" for "A.TXT", which the listing, compared exactly, doesn't. The server answers once its
+    own storage has the file; for a cloud drive it first buffers the whole upload (115, 123, Aliyun, Baidu, ...), so
+    the answer may come long after the last byte: it is waited for `upload_wait` seconds, and `upload_wait_per_mib`
+    more for each MiB.
 
 Names
     "\\" is taken as "/" by the server. A rename that changes only the case of a name, which a storage that
-    ignores case (OpenList's Local storage on Windows or macOS) refuses as taken, goes through a third name.
+    ignores case (OpenList's Local storage on Windows or macOS) refuses as taken, goes through a third name; such a
+    storage refuses an upload of a name in other case (see Uploads).
 """
 
 from __future__ import annotations
@@ -186,6 +192,10 @@ class OpenListDriver(StorageDriver):
             errors["url"] = gettext("The address should start with http:// or https://, like https://alist.example.com.")
         if str(config.get("username") or "").strip() and not config.get("password"):
             errors["password"] = gettext("Give the password of that account too.")
+        token = str(config.get("token") or "").strip()
+        if token and not (token.isascii() and token.isprintable() and " " not in token):  # it goes in a header
+            errors["token"] = gettext("The server's token has only ASCII letters, digits and symbols. Please copy it again "
+                                      "from its settings (Settings → Other).")
         try:
             paths.clean(config.get("base_path") or "/")
         except InvalidPath as error:
@@ -431,8 +441,11 @@ class OpenListDriver(StorageDriver):
         existing = self._existing(path)
         if existing is not None and existing.get("is_dir"):
             raise AlreadyExists()
+        # Overwrite only what the site asked about, and the folder password as UTF-8: see Uploads and Login in the
+        # module's docstring.
         headers = {"File-Path": urllib.parse.quote(self._remote(path), safe="/"), "Content-Length": str(size),
-                   "Overwrite": "true", "As-Task": "false", "Password": self._password()}
+                   "Overwrite": "true" if existing is not None else "false", "As-Task": "false",
+                   "Password": self._password().encode()}
         mime = filetypes.guess_type(paths.name(path), strict=False)[0]
         if mime:
             headers["Content-Type"] = mime

@@ -246,6 +246,33 @@ class OpenListTests(FakeMixin, unittest.TestCase):
         self.assertEqual([e.name for e in d.list("/")], ["Case.txt"])
         self.assertEqual(d.open("/Case.txt").read(), b"c")
 
+    def test_an_upload_in_other_case_on_a_storage_that_ignores_it(self):
+        """The site asks before replacing a file, and needs 删除 then (D17a), when stat() finds it: by its exact name in
+        the folder's listing. "A.TXT" is a new file to it, though OpenList's Local storage on Windows opens "a.txt" for
+        it: the upload says "Overwrite: false", and OpenList refuses it as taken. A file stat() finds is replaced."""
+        d = self.new_driver()
+        self.put(d, "/a.txt", b"old content")
+        self.fake.ignore_case = True
+        with self.assertRaises(NotFound):
+            d.stat("/A.TXT")
+        with self.assertRaises(AlreadyExists):
+            self.put(d, "/A.TXT", b"new")
+        self.assertEqual([e.name for e in d.list("/")], ["a.txt"])
+        self.assertEqual(d.open("/a.txt").read(), b"old content")
+        self.put(d, "/a.txt", b"replaced")
+        self.assertEqual(d.open("/a.txt").read(), b"replaced")
+        self.put(d, "/b.txt", b"b")
+        self.assertEqual([r["overwrite"] for r in self.fake.put_requests], ["false", "false", "true", "false"])
+
+    def test_a_folder_password_that_isnt_ascii(self):
+        """OpenList takes any folder password. Uploads send it in a header, as UTF-8: the server compares the header's
+        bytes as they come, as it compares the password the listings send in JSON (alice needs it for both)."""
+        self.fake.locked_password = "文件夹密码"
+        alice = self.new_driver(username="alice", password="pw-alice", folder_password="文件夹密码")
+        self.put(alice, "/locked/新文件.txt", b"new")
+        self.assertEqual([e.name for e in alice.list("/locked")], ["新文件.txt"])
+        self.assertEqual(alice.open("/locked/新文件.txt").read(), b"new")
+
     def test_error_messages(self):
         d = self.new_driver()
         for message in ("the share does not exist", "failed get obj: failed to get obj: NoSuchKey: The specified key does not exist.",
@@ -262,6 +289,11 @@ class OpenListTests(FakeMixin, unittest.TestCase):
         self.assertIn("url", check({"url": "alist.example.com"}))
         self.assertIn("password", check({"url": "https://x.example", "username": "a"}))
         self.assertIn("base_path", check({"url": "https://x.example", "base_path": "/a/../b"}))
+        # The token goes in a header: printable ASCII, without spaces (those around it are dropped).
+        self.assertEqual(check({"url": "https://x.example", "token": " openlist-AbC_123.x "}), {})
+        for token in ("令牌", "openlist-abc\u200b", "open list", "openlist\x7f"):
+            with self.subTest(token=token):
+                self.assertIn("token", check({"url": "https://x.example", "token": token}))
 
     def test_a_server_that_isnt_one(self):
         other = FakeServer(lambda req: Response(200, b"<html>hello</html>", {"Content-Type": "text/html"})).start()

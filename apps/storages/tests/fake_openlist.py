@@ -11,12 +11,15 @@ It answers as those servers do (OpenList's server/handles and server/middlewares
   code 400 "username or password is incorrect", as AList v3 answers it.
 - A user may have a base path of its own (`bases`): the API's paths are below it (user.JoinPath), /d/<path> takes
   the server's full path, and GET /api/me gives it as "base_path".
-- Folder passwords ("meta" passwords) for the paths below `locked`, which the admin doesn't need.
+- Folder passwords ("meta" passwords) for the paths below `locked`, which the admin doesn't need; an upload gives it
+  in its Password header (middlewares.FsUp), compared as the bytes sent: the server decodes nothing.
 - /api/fs/list gives each file's "sign", and so does /api/fs/get, which also asks the file's storage for a download
   link (FsGet's fs.Link): `no_links` are full paths whose storage gives none, a code 500.
 - /d/<path> checks the sign first (sign_all, the default), then looks for the file; Range.
 - /api/fs/mkdir and PUT /api/fs/put make the folders above; rename, move and copy refuse a taken name with 403
-  "file [x] exists" (no overwrite).
+  "file [x] exists" (no overwrite). PUT /api/fs/put (FsStream) looks for a taken name only with "Overwrite: false"
+  (403 "file exists"); else the storage's Put replaces what is there, on a disk that ignores case the file of that
+  name in any case (os.Create opens it, and it keeps its name).
 
 Shares (OpenList 4): shares[id] = (folder or file, password or None); /api/fs/list of /@s/<id>/<path> lists it for
 anyone with the password ("the share does not exist" for an unknown id, as dealError says; a share of one file lists
@@ -28,7 +31,7 @@ the file itself), login_refusal ((code, message) for every login), task_moves (m
 which are over after task_polls asks of /api/task/<kind>/info; task_error makes them fail), put_delay (seconds before an
 upload's answer, as a storage OpenList uploads to after buffering), put_status (a proxy's answer to uploads, e.g.
 413), fail_status (a proxy's answer to every API call). Records: calls (the API paths asked), download_requests
-(the headers /d and /sd got), put_requests (the headers of the uploads).
+(the headers /d and /sd got), put_requests (the headers of the uploads: content_type, content_length, overwrite).
 """
 
 from __future__ import annotations
@@ -140,9 +143,13 @@ class FakeOpenList:
 
     def _taken(self, path: str) -> bool:
         """Whether fs.Get finds something at `path` (ignoring case on a disk that does)."""
+        return self._match(path) is not None
+
+    def _match(self, path: str) -> str | None:
+        """The path in the tree that `path` opens: itself, or on a disk that ignores case the one in any case."""
         if self.ignore_case:
-            return any(p.lower() == path.lower() for p in self.tree)
-        return path in self.tree
+            return next((p for p in self.tree if p.lower() == path.lower()), None)
+        return path if path in self.tree else None
 
     def _make_dirs(self, path: str) -> None:
         if path in self.tree:
@@ -306,7 +313,8 @@ class FakeOpenList:
         return ok()
 
     def _put(self, req) -> Response:
-        self.put_requests.append({"content_type": req.header("Content-Type"), "content_length": req.header("Content-Length")})
+        self.put_requests.append({"content_type": req.header("Content-Type"), "content_length": req.header("Content-Length"),
+                                  "overwrite": req.header("Overwrite")})
         if self.put_status:
             return Response(self.put_status, b"<html>413 Request Entity Too Large</html>", {"Content-Type": "text/html"})
         user = self.user = self._user(req)
@@ -316,16 +324,18 @@ class FakeOpenList:
         if not raw:
             raise fail(400, "file path is empty")
         path = self._joined(user, urllib.parse.unquote(raw))
+        # The header's bytes as they came (http.server read them as Latin-1): a UTF-8 password matches.
+        self._check_password(path, (req.header("Password") or "").encode("latin-1").decode("utf-8", "replace"))
         length = req.header("Content-Length")
         if length is None or int(length) != len(req.body):
             raise fail(400, "content length mismatch")
-        existing = self.tree.get(path)
-        if existing is not None and existing["dir"]:
-            raise fail(500, "object already exists")
-        if existing is not None and req.header("Overwrite") == "false":
+        if req.header("Overwrite") == "false" and self._taken(path):
             raise fail(403, "file exists")
+        found = self._match(path)
+        if found is not None and self.tree[found]["dir"]:
+            raise fail(500, "object already exists")
         self._make_dirs(self._parent(path))
-        self.tree[path] = self._node(False, req.body)
+        self.tree[found or path] = self._node(False, req.body)
         return ok({"task": None})
 
     # -- tasks (server/handles/task.go)

@@ -9282,6 +9282,16 @@ msgstr "ImgBed 不能重命名或移动存在它旧版 Telegram 渠道或 Telegr
 #: apps/storages/drivers/cf_imgbed.py
 #, python-format
 msgid ""
+"ImgBed can't rename the file \"%(name)s\" in it: its id has an empty or \"."
+"\" folder name, which the address of a rename drops, and would name another "
+"file. So the folder can't be renamed or moved here."
+msgstr ""
+"ImgBed 没法给里面的文件「%(name)s」改名：它的 id 里有空的或「.」文件夹名，改"
+"名用的网址会去掉它们，指到别的文件上，所以这个文件夹在这里不能改名或移动。"
+
+#: apps/storages/drivers/cf_imgbed.py
+#, python-format
+msgid ""
 "ImgBed listed no file in \"%(name)s\", so nothing was moved. Please try "
 "again later."
 msgstr "ImgBed 没有列出「%(name)s」里的文件，什么也没有移动，请稍后再试。"
@@ -12734,6 +12744,14 @@ msgstr "地址要以 http:// 或 https:// 开头，比如 https://alist.example.
 #: apps/storages/drivers/openlist.py
 msgid "Give the password of that account too."
 msgstr "请同时填写这个账号的密码。"
+
+#: apps/storages/drivers/openlist.py
+msgid ""
+"The server's token has only ASCII letters, digits and symbols. Please copy "
+"it again from its settings (Settings → Other)."
+msgstr ""
+"服务器的令牌只有英文字母、数字和半角符号，请从它的设置（设置 → 其他）里重新复"
+"制一遍。"
 
 #: apps/storages/drivers/openlist.py
 #, python-format

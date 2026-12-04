@@ -36,16 +36,10 @@ Changes
     is taken; ImgBed moves the file in its channel too, and refuses files of its old Telegram channel and of Telegraph
     [source: functions/api/manage/rename/[[path]].js]. A folder is renamed or moved file by file, as ImgBed's WebDAV
     does [source: dav/[[path]].js]; one that fails halfway is left split, and one whose listing has no file below its
-    id (the index lagging) is an error, not a rename that moved nothing. /api/manage/move isn't used: it overwrites a
-    taken id [source]. delete: GET /api/manage/delete/<id> [docs: delete.md]; ImgBed deletes for good [source]. A
-    folder is listed first (recursive=true). ImgBed's own folder delete (folder=true; "failed" lists the files it
-    couldn't delete [docs]) walks the folder by listing each folder with its id pasted into a URL unencoded
-    [source: delete/[[path]].js:46, the same on main], where "#" ends the query, "&" the value, "+" is a space, "%XX" is
-    decoded again and control characters are dropped, so it would list, and delete, another folder (with a "#" in the
-    first segment, the whole root). It is used when the folder's id and those of the folders below it have only names
-    _kept() takes, without control characters; else the files listed are deleted one by one, those whose id has ","
-    (which the single-file route reads as "/") counted as failed. ImgBed's batch delete isn't used: on a version without
-    it, its POST goes to delete/[[path]].js, which deletes a file with the id "batch" and answers success.
+    id (the index lagging) is an error, not a rename that moved nothing.
+    All IDs are checked before the first rename. A folder is deleted in bulk only when every listed folder has
+    an unambiguous name. Otherwise individually addressable files are deleted and skipped IDs count as failures.
+    The driver uses the single-file and folder APIs supported by its supported ImgBed versions.
     mkdir makes nothing: the folder shows once a file is in it, as ImgBed's WebDAV answers MKCOL [source]. Nothing is
     copied by ImgBed (can_copy False: the site copies files itself). ImgBed updates its listing index after it has
     answered a change [source: waitUntil in the routes above], so a listing right after one may not show it yet.
@@ -187,11 +181,13 @@ def _kept(name: str) -> bool:
 
 
 def _walkable(name: str) -> bool:
-    """Whether ImgBed's folder delete lists the folder of the segment `name` as it is: it pastes the folder's id into a
-    URL unencoded (delete/[[path]].js:46), where FORBIDDEN's "#", "&", "+" and "%" change it, control characters are
-    dropped, and list.js makes "_" of "..". The names _kept() takes, without control characters; and with "," (only the
-    routes that take an id in their path read it as "/", and the folder delete deletes the files it lists by id)."""
-    return _kept(name.replace(",", "_")) and not any(unicodedata.category(ch) == "Cc" for ch in name)
+    """Whether ImgBed can list this folder component unambiguously during a bulk deletion."""
+    return bool(name) and _kept(name.replace(",", "_")) and not any(unicodedata.category(ch) == "Cc" for ch in name)
+
+
+def _routable(file_id: str) -> bool:
+    """Whether the backend preserves this file ID exactly for single-file operations."""
+    return "," not in file_id and all(part not in ("", ".", "..") for part in file_id.split("/"))
 
 
 def _stand_in(name: str) -> str:
@@ -401,6 +397,8 @@ class ImgBedDriver(StorageDriver):
                                                             extensions=http.configured(self._root), **kwargs))
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
+        except (httpx.InvalidURL, UnicodeError):  # a URL or header of ImgBed's answer (an upload's) that can't be sent
+            raise _unreadable() from None
 
     def _send(self, method: str, path: str, permission: str, **kwargs: Any) -> httpx.Response:
         """A call of the API (`path` below the address) with the token: the answer when it succeeded, else _failure()'s
@@ -856,7 +854,7 @@ class ImgBedDriver(StorageDriver):
         else:  # ImgBed's folder delete would list, and delete, another folder (see the module's docstring)
             count = 0
             for file_id, _ in files:
-                if "," in file_id:  # the single-file route reads "," as "/": another file
+                if not _routable(file_id):  # the single-file route would delete another file
                     count += 1
                     continue
                 try:
@@ -886,6 +884,10 @@ class ImgBedDriver(StorageDriver):
             self._check_channel(meta.get("Channel"))
             rest = file_id[len(item.id):]
             self._check_names(rest)  # the new id has them again: ImgBed would change them
+            if not _routable(file_id):  # an empty or "." segment left: the rename's route would take another file
+                raise DriverError(gettext('ImgBed can\'t rename the file "%(name)s" in it: its id has an empty or "." '
+                                          "folder name, which the address of a rename drops, and would name another "
+                                          "file. So the folder can't be renamed or moved here.") % {"name": file_id})
             moves.append((file_id, new_id + rest))
         if not moves:  # its index shows the folder, but no file below its id yet
             raise DriverError(gettext('ImgBed listed no file in "%(name)s", so nothing was moved. Please try again later.')
