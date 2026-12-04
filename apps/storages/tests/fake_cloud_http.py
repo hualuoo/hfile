@@ -143,6 +143,7 @@ def file_response(data: bytes, range_header: str | None, headers: dict[str, str]
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64  # Concurrent driver tests open more connections than the default backlog of five.
     connections = 0
 
     def process_request(self, request, client_address):

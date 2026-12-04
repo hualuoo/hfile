@@ -27,6 +27,7 @@ import os
 import re
 import shutil as local_shutil
 import stat as stat_module
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -89,6 +90,7 @@ class FakeSMB:
         self.links: dict[str, Exception] = {}
         self.disk_full = False
         self.refuse_replace = False
+        self._rename_lock = threading.Lock()
         self.opens: list[tuple[str, str, str | None]] = []  # (path in the share, mode, share_access) of open_file
         self.sessions: list[dict[str, Any]] = []
         self.resets = 0
@@ -222,15 +224,17 @@ class FakeSMB:
         """What smb.rename_information() does on a server: SMB's rename refuses a name another entry has unless
         `replace` (Linux's would replace it), not the entry's own name in other capitals, which is what a share
         that ignores case sees (and Windows here)."""
-        local_src, local_dst = self._local(src, kwargs), self._local(dst, kwargs)
-        if os.path.exists(local_dst) and not os.path.samefile(local_src, local_dst):
-            if not replace:
-                raise OSError(errno.EEXIST, "STATUS_OBJECT_NAME_COLLISION", dst)
-            if self.refuse_replace:  # MS-FSCC: "the target file was open and ReplaceIfExists is nonzero"
-                raise SMBOSError(NtStatus.STATUS_ACCESS_DENIED, src, dst)
-            os.replace(local_src, local_dst)
-            return
-        os.rename(local_src, local_dst)
+        # The SMB server checks the destination and renames it in one operation.
+        with self._rename_lock:
+            local_src, local_dst = self._local(src, kwargs), self._local(dst, kwargs)
+            if os.path.exists(local_dst) and not os.path.samefile(local_src, local_dst):
+                if not replace:
+                    raise OSError(errno.EEXIST, "STATUS_OBJECT_NAME_COLLISION", dst)
+                if self.refuse_replace:  # MS-FSCC: "the target file was open and ReplaceIfExists is nonzero"
+                    raise SMBOSError(NtStatus.STATUS_ACCESS_DENIED, src, dst)
+                os.replace(local_src, local_dst)
+                return
+            os.rename(local_src, local_dst)
 
     def _copyfile(self, src, dst, follow_symlinks=True, **kwargs):
         local_shutil.copyfile(self._local(src, kwargs), self._local(dst, kwargs))
