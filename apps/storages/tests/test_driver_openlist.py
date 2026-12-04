@@ -17,8 +17,10 @@ from apps.storages.drivers import http
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, NotADirectory, NotFound
 from apps.storages.drivers.openlist import OpenListDriver, OpenListShareDriver
 from apps.storages.tests.contract import EMPTY_FOLDER, READ_ONLY_TREE, DriverContract, ReadOnlyContract
-from apps.storages.tests.fake_cloud_http import FakeServer, Response
+from apps.storages.tests.fake_cloud_http import LONG, FakeServer, LongBody, Response, json_response
 from apps.storages.tests.fake_openlist import FakeOpenList
+
+JSON = {"Content-Type": "application/json"}
 
 
 def driver_class(**attrs):
@@ -309,6 +311,78 @@ class OpenListTests(FakeMixin, unittest.TestCase):
             d.delete("/nope")
         with self.assertRaises(NotFound):
             d.rename("/nope", "x")
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so a server
+        answering slowly but steadily held a listing (and the admin waiting on 测试连接) as long as it liked."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+
+        def slow():
+            yield b'{"code": 200, "message": "success", "data": {"content": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path == "/api/fs/list" else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_calls_that_take_long(self):
+        """An upload takes as long as its bytes do, and within one of its storages the server moves or copies before it
+        answers: these have no deadline but httpx's for each read."""
+        d = self.new_driver()
+        self.put(d, "/a.txt", b"a")
+        d.mkdir("/dst")
+        self.fake.put_delay = 1.0
+
+        def late(request):
+            if request.path in ("/api/fs/copy", "/api/fs/move"):
+                time.sleep(1.0)
+            return None  # the fake's own answer
+
+        with self.fake.server.intercepting(late), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            self.put(d, "/b.txt", b"b")
+            d.copy("/a.txt", "/dst")
+            d.move("/b.txt", "/dst")
+        self.assertEqual(sorted(e.name for e in d.list("/dst")), ["a.txt", "b.txt"])
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read, an error page's and an upload's too: one without end (a
+        broken server, or a proxy before it) was read into memory as long as it went on. A folder's listing is one
+        answer (per_page 0)."""
+        d = self.new_driver()
+        d.list("/")
+        for case, status, where, call, words in (
+                ("a listing", 200, "/api/fs/list", lambda: d.list("/"), b'{"code": 200, "data": {"content": null}}'),
+                ("an error page", 502, "/api/fs/list", lambda: d.list("/"), b"<html>502 Bad Gateway</html>"),
+                ("an upload", 200, "/api/fs/put", lambda: self.put(d, "/b.txt", b"b"), b'{"code": 200, "data": null}')):
+            body = LongBody(words)
+            answer = lambda request: Response(status, body, JSON, length=LONG) if request.path == where else None
+            with self.subTest(case):
+                with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                        self.assertRaises(BackendError):
+                    call()
+                self.assertLess(body.sent, LONG // 4)
+
+    def test_answers_that_cant_be_read(self):
+        """A number of more digits than a 64-bit one has, which int() refuses past 4300 (ValueError), is a size that
+        isn't known; JSON nested too deeply for json (RecursionError: 40 KB of [[[...]]]) is an answer that can't be
+        understood. Both were a 500 at the site."""
+        d = self.new_driver()
+        d.list("/")
+        item = {"name": "a.bin", "size": "1" * 5000, "is_dir": False, "modified": "2026-01-02T03:04:05Z"}
+        listing = lambda request: (json_response({"code": 200, "message": "success", "data": {"content": [item]}})
+                                   if request.path == "/api/fs/list" else None)
+        with self.fake.server.intercepting(listing):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("a.bin", None)])
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if request.path == "/api/fs/list" else None
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
 
 
 class ShareFixture:

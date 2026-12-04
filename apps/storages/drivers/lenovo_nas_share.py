@@ -16,20 +16,24 @@ Paths
     the share's root; listings are cached for cache_ttl seconds. A listing comes in pages of page_size items,
     page counting from 0: the page asks for page 0 of 5000 only [page]. The next pages are asked for while
     has_more is true [OpenList: the field], which the page never does, so that is untested: the paging stops at
-    a page that brings no new item, with a warning in the log when has_more still said there was more.
+    a page that brings no new item, with a warning in the log when has_more still said there was more, and a
+    listing of more than max_pages pages is an error (_cloud.Pages). The pages of a listing have
+    http.CALL_SECONDS in all.
 
 Login
     access?code=<share code>&password=<extraction code> gives data.stoken, valid for data.expires_in seconds
-    [page]; the other calls send it as stoken. It is asked for again shortly before it expires, and once more
-    when a call is refused with -40001, which the page takes for an expired token (it asks for the extraction
-    code again) [page]. A refusal of the extraction code is remembered for half a minute (TokenCache).
+    [page]; the other calls send it as stoken. It is asked for again shortly before it expires (a day after it was
+    given at the latest), and once more when a call is refused with -40001, which the page takes for an expired
+    token (it asks for the extraction code again) [page]. A refusal of the extraction code is remembered for half a
+    minute (TokenCache).
 
 Requests
     GET <host>/oneproxy/api/share/v1/<call>?<query>, the values percent-encoded as encodeURIComponent() does it,
     without other headers [page]. The answer is {"result": true, "data": ...} or {"result": false, "error":
     {"code", "msg"}} [page]. The codes [page: its constants and messages]: -40001 a wrong extraction code (at
     access) or a share token that has expired (elsewhere), -40004 no such share (at access) or file, -40006 the
-    share has expired, -40007 it was cancelled, -45005 the device that shares it is offline.
+    share has expired, -40007 it was cancelled, -45005 the device that shares it is offline. A call has
+    http.CALL_SECONDS in all, its tries included, and its answer is read up to http.ANSWER_BYTES (http.fetch()).
 
 Host
     https://siot-share.lenovo.com.cn [page]. OpenList's documentation says that the device's own address on its
@@ -41,16 +45,16 @@ Downloads
     dtoken [OpenList], not the share token: download_url() gives that link, at the cost of a request. If param
     ever carries the share token (stoken), it gives None and the site sends the file. open() fetches the link
     with the Range; an answer of the whole file is cut down here. A JSON answer whose length isn't the file's is
-    taken for the API's error (the API answers its errors with HTTP 200) and read, ERROR_BYTES at most. Untested:
-    how long a link lasts, whether it checks the Referer, which name the browser saves the file under, and how
-    the link answers when it fails.
+    taken for the API's error (the API answers its errors with HTTP 200) and read as http.read_error() reads one.
+    Untested: how long a link lasts, whether it checks the Referer, which name the browser saves the file under,
+    and how the link answers when it fails.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import re
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
@@ -61,6 +65,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     TTLCache,
     as_int,
@@ -88,7 +94,6 @@ from .base import (
 
 SERVICE = gettext_lazy("Lenovo NAS")
 HOST = "https://siot-share.lenovo.com.cn"
-ERROR_BYTES = 64 * 1024  # of a download that answered JSON instead of the file, read at most
 _CODE = re.compile(r"[A-Za-z0-9._~-]{1,128}")
 _UNESCAPED = "-_.!~*'()"  # what encodeURIComponent() leaves as it is, besides letters and digits
 _log = logging.getLogger("hfile.storage")
@@ -146,8 +151,10 @@ class LenovoNasShareDriver(StorageDriver):
     # The API and tuning; tests make them small.
     api_path: ClassVar[str] = "/oneproxy/api/share/v1"
     page_size: ClassVar[int] = 5000  # items a listing asks for at a time, as the page does
+    max_pages: ClassVar[int] = MAX_PAGES  # pages of one listing at most
     cache_ttl: ClassVar[float] = 30.0  # seconds a folder's listing is used
     token_lifetime: ClassVar[float] = 600.0  # seconds a share token is used when access doesn't say
+    token_longest: ClassVar[float] = 86400.0  # and at most, whatever it says
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
         super().__init__(config, on_update=on_update)
@@ -189,19 +196,23 @@ class LenovoNasShareDriver(StorageDriver):
         stoken = data.get("stoken") if isinstance(data, dict) else None
         if not isinstance(stoken, str) or not stoken:
             raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
-        lifetime = as_int(data.get("expires_in"))
-        return stoken, float(lifetime) if lifetime is not None and lifetime > 0 else self.token_lifetime
+        lifetime = as_int(data.get("expires_in"))  # at most token_longest: float() refuses an int of 309 digits
+        return stoken, float(min(lifetime, self.token_longest)) if lifetime is not None and lifetime > 0 else self.token_lifetime
 
     # -- requests
 
-    def _call(self, call: str, query: Mapping[str, Any], *, token: bool = True) -> Any:
+    def _call(self, call: str, query: Mapping[str, Any], *, token: bool = True, ends: float | None = None) -> Any:
         """The data of a call of the share API; DriverError for a refusal. With `token` the share token goes
-        along, and is asked for again once when the call says it has expired."""
+        along, and is asked for again once when the call says it has expired. `ends`: when the call must be over,
+        its tries included (a time.monotonic(), which the pages of a listing share), http.CALL_SECONDS from now
+        unless given."""
+        ends = time.monotonic() + http.CALL_SECONDS if ends is None else ends
         for attempt in range(2):
             stoken = self._tokens.get() if token else None
             values = {"code": self._code, **({"stoken": stoken} if stoken is not None else {}), **query}
             try:
-                response = self._http.get(f"{self._host}{self.api_path}/{call}{_query(values)}")
+                request = self._http.build_request("GET", f"{self._host}{self.api_path}/{call}{_query(values)}")
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             if 300 <= response.status_code < 400:  # the API makes no redirects
@@ -252,9 +263,11 @@ class LenovoNasShareDriver(StorageDriver):
                 raise NotADirectory()
         items: dict[str, tuple[Entry, str]] = {}
         seen: set[str] = set()
+        pages = Pages(SERVICE, self.max_pages)
+        ends = time.monotonic() + http.CALL_SECONDS  # for all the pages
         page = 0
         while True:
-            data = self._call("files", {"num": self.page_size, "page": page, **query})
+            data = self._call("files", {"num": self.page_size, "page": page, **query}, ends=ends)
             found = data.get("list") if isinstance(data, dict) else None
             if not isinstance(found, list):
                 raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
@@ -277,6 +290,7 @@ class LenovoNasShareDriver(StorageDriver):
                                  "would come; the folder may show only part of what is in it", SERVICE, page, path)
                 break
             page += 1
+            pages.next_page(page, [raw.get("path") for raw in found if isinstance(raw, dict)])  # max_pages at most
         self._listings.put(path, items)
         return items
 
@@ -329,27 +343,13 @@ class LenovoNasShareDriver(StorageDriver):
 
     def _error_answer(self, response: httpx.Response, expected: int | None) -> DriverError | None:
         """The error of a download that answered JSON instead of the file: a JSON answer whose length isn't
-        `expected` (the file's, or the range's), read (ERROR_BYTES at most) and closed. None for anything else."""
+        `expected` (the file's, or the range's), read (http.read_error(): its first 64 KiB, in 10 seconds at most) and
+        closed. None for anything else."""
         kind = response.headers.get("content-type", "").lower()
         length = as_int(response.headers.get("content-length"))
         if "json" not in kind or expected is None or length is None or length == expected:
             return None
-        pieces: list[bytes] = []
-        size = 0
-        try:
-            for piece in response.iter_bytes():
-                pieces.append(piece)
-                size += len(piece)
-                if size > ERROR_BYTES:
-                    break
-        except httpx.HTTPError:
-            pass
-        finally:
-            response.close()
-        try:
-            answer = json.loads(b"".join(pieces)[:ERROR_BYTES])
-        except ValueError:
-            answer = None
+        answer = json_or_none(http.read_error(response))
         if isinstance(answer, dict) and answer.get("result") is False:
             error = answer.get("error") if isinstance(answer.get("error"), dict) else {}
             return self._refusal(as_int(error.get("code")), short(error.get("msg")), access=False)

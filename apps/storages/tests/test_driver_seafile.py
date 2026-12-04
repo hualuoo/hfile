@@ -17,7 +17,10 @@ from apps.storages.drivers import http
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, NotFound
 from apps.storages.drivers.seafile import SeafileDriver
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_seafile import FakeSeafile
+
+JSON = {"Content-Type": "application/json"}
 
 
 class Stream(io.RawIOBase):
@@ -304,6 +307,88 @@ class SeafileTests(FakeMixin, unittest.TestCase):
         with self.assertRaises(NotFound) as caught:
             self.new_driver(library="nope").list("/")
         self.assertIn("nope", caught.exception.message)
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so a server
+        answering slowly but steadily held a listing (and the admin waiting on 测试连接) as long as it liked."""
+        self.fake.add_library("lib")
+        d = self.new_driver(library="lib")
+        d.list("/")  # logged in, the library found
+
+        def slow():
+            yield b"["
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path.endswith("/dir/") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_calls_that_take_long(self):
+        """An upload takes as long as its bytes do, and Seafile copies the files' blocks of a move or copy between
+        libraries before it answers: these have no deadline but httpx's for each read."""
+        self.fake.add_library("lib")
+        self.fake.add_library("other")
+        d = self.new_driver()
+        self.put(d, "/lib/a.txt", b"a")
+        self.fake.upload_delay = 1.0
+
+        def late(request):
+            if "/sync-batch-" in request.path:
+                time.sleep(1.0)
+            return None  # the fake's own answer
+
+        with self.fake.server.intercepting(late), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            self.put(d, "/lib/b.txt", b"b")
+            d.copy("/lib/a.txt", "/other")
+            d.move("/lib/b.txt", "/other")
+        self.assertEqual(self.names(d, "/other"), ["a.txt", "b.txt"])
+        self.assertEqual(self.names(d, "/lib"), ["a.txt"])
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read, an error's and an upload's too: one without end (a broken
+        server, or a proxy before it) was read into memory as long as it went on. A folder's listing is one answer."""
+        self.fake.add_library("lib")
+        d = self.new_driver(library="lib")
+        self.put(d, "/a.txt", b"a")
+        for case, status, where, call, words in (
+                ("a listing", 200, "/dir/", lambda: d.list("/"), b"["),
+                ("an error", 500, "/dir/", lambda: d.list("/"), b'{"error_msg": "Internal Server Error"}'),
+                ("an upload", 200, "/upload-api/", lambda: self.put(d, "/b.txt", b"b"), b'[{"name": "b.txt", "size": 1}]')):
+            body = LongBody(words)
+            answer = lambda request: Response(status, body, JSON, length=LONG) if where in request.path else None
+            with self.subTest(case):
+                with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                        self.assertRaises(BackendError):
+                    call()
+                self.assertLess(body.sent, LONG // 4)
+
+    def test_answers_that_cant_be_read(self):
+        """A number of more digits than a 64-bit one has, which int() refuses past 4300 (ValueError), is a size that
+        isn't known; JSON nested too deeply for json (RecursionError: 40 KB of [[[...]]]) is an answer that can't be
+        understood, an error's too. Both were a 500 at the site."""
+        self.fake.add_library("lib")
+        d = self.new_driver(library="lib")
+        d.list("/")
+        listing = lambda request: (json_response([{"type": "file", "name": "a.bin", "size": "1" * 5000, "mtime": 1767225600}])
+                                   if request.path.endswith("/dir/") else None)
+        with self.fake.server.intercepting(listing):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("a.bin", None)])
+        for status in (200, 400):
+            deep = lambda request: Response(status, b"[" * 20000 + b"]" * 20000, JSON) if request.path.endswith("/dir/") else None
+            with self.subTest(status=status), self.fake.server.intercepting(deep), self.assertRaises(DriverError):
+                d.list("/")
+
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made every
+        request fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        errors = SeafileDriver.validate_config({"url": "https://seafile.example.com", "token": "令牌ｔｏｋｅｎ"})
+        self.assertEqual(list(errors), ["token"])
 
 
 if __name__ == "__main__":

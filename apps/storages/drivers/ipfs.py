@@ -15,7 +15,8 @@ Requests
     file as multipart/form-data, streamed), files/mkdir (parents), files/mv, files/cp (cheap: it links the same
     blocks), files/rm (recursive). MFS's mv and cp put the item inside a folder that has the target's name, so
     the target is looked at first. Errors are a 500 with {"Message": ...}. MFS keeps no modification times by
-    default: none are shown.
+    default: none are shown. A call has http.CALL_SECONDS in all, and its answer is read up to http.ANSWER_BYTES
+    (http.fetch()); an upload has no deadline, as it takes as long as its bytes do.
 
 Downloads
     open() reads through the RPC API, asking for the bytes as they are (Accept-Encoding: identity): a compressed
@@ -45,7 +46,7 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
-from ._cloud import as_int, exact_body, json_or_none, short, transport_error, usable_name
+from ._cloud import as_int, check_header, exact_body, json_or_none, short, transport_error, usable_name
 from .base import (
     AlreadyExists,
     AuthError,
@@ -113,6 +114,8 @@ class IPFSDriver(StorageDriver):
             url = httpx.URL(raw) if raw else None
             if url is None or url.scheme not in ("http", "https") or not url.host:
                 errors[key] = gettext("The address should start with http:// or https://, like http://127.0.0.1:5001.")
+        if (message := check_header(str(config.get("token") or "").strip(), gettext("Token"))):  # in a header
+            errors["token"] = message
         try:
             paths.clean(config.get("base_path") or "/")
         except InvalidPath as error:
@@ -125,8 +128,11 @@ class IPFSDriver(StorageDriver):
         return paths.rebase(path, self._base)
 
     def _request(self, command: str, params: list[tuple[str, Any]], **kwargs: Any) -> httpx.Response:
+        # The call by a deadline; but an upload (the file as `content`) takes as long as its bytes do.
+        ends = None if kwargs.get("content") is not None else time.monotonic() + http.CALL_SECONDS
         try:
-            response = self._http.post(f"{self._api}/files/{command}", params=params, **kwargs)
+            request = self._http.build_request("POST", f"{self._api}/files/{command}", params=params, **kwargs)
+            response = http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         if response.status_code != 200:
@@ -176,6 +182,8 @@ class IPFSDriver(StorageDriver):
             raise NotADirectory()
         answer = json_or_none(self._request("ls", [("arg", self._mfs(path)), ("long", "true")]))
         items = answer.get("Entries") if isinstance(answer, dict) else None
+        if not isinstance(answer, dict) or not isinstance(items, (list, type(None))):
+            raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
         entries = []
         for item in items or []:  # null for an empty folder
             if isinstance(item, dict) and usable_name(item.get("Name")) and not item["Name"].startswith(TEMP_PREFIX):
@@ -195,7 +203,9 @@ class IPFSDriver(StorageDriver):
         return info
 
     def open(self, path: str, offset: int = 0, length: int | None = None) -> ReadStream:
-        total = as_int(self._file(path).get("Size")) or 0
+        total = as_int(self._file(path).get("Size"))
+        if total is None or total < 0:  # where the file ends isn't known: it would read as empty, and complete
+            raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
         size = total - offset if length is None else length
         params = [("arg", self._mfs(path)), ("offset", offset)] + ([("count", length)] if length is not None else [])
         request = self._http.build_request("POST", f"{self._api}/files/read", params=params, headers={"Accept-Encoding": "identity"})
@@ -234,7 +244,7 @@ class IPFSDriver(StorageDriver):
         if not self._gateway:
             return None
         cid = self._file(path).get("Hash")
-        if not isinstance(cid, str) or not cid.isalnum():
+        if not isinstance(cid, str) or not (cid.isascii() and cid.isalnum()):  # isalnum() alone takes "²"
             return None
         return f"{self._gateway}/ipfs/{cid}?" + urllib.parse.urlencode({"filename": filename, "download": "true"})
 

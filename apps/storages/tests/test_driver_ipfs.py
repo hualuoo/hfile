@@ -6,15 +6,18 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_ipfs
 from __future__ import annotations
 
 import io
+import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 import httpx
 
+from apps.storages.drivers import http
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError
 from apps.storages.drivers.ipfs import IPFSDriver
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_ipfs import FakeKubo
 
 JSON = {"Content-Type": "application/json"}
@@ -126,6 +129,95 @@ class IPFSTests(FakeMixin, unittest.TestCase):
         with self.fake.server.intercepting(answer), self.assertRaisesRegex(DriverError, "the node is busy"):
             d.open("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all: httpx only limits each read, so a node answering slowly but steadily
+        held a listing (and the admin waiting on 测试连接) as long as it liked."""
+        d = self.new_driver()
+
+        def slow():
+            yield b'{"Entries": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path.endswith("/files/ls") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_an_upload_has_no_deadline(self):
+        """An upload takes as long as its bytes do: the node answers once it has written the file."""
+        d = self.new_driver()
+
+        def late(request):
+            if request.path.endswith("/files/write"):
+                time.sleep(1.0)
+            return None  # the fake's own answer
+
+        with self.fake.server.intercepting(late), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            d.write("/a.txt", io.BytesIO(b"abc"), 3)
+        self.assertEqual(d.open("/a.txt").read(), b"abc")
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end (a broken node, or a proxy before it) was
+        read into memory as long as it went on. A folder's listing is one answer."""
+        d = self.new_driver()
+        body = LongBody(b'{"Entries": null}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path.endswith("/files/ls") else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_answers_that_cant_be_read(self):
+        """Entries of another type than a list (a TypeError) and JSON nested too deeply for json (RecursionError: 40 KB
+        of [[[...]]]) are an answer that can't be understood; a number of more digits than a 64-bit one has, which
+        int() refuses past 4300 (ValueError), a size that isn't known. They were a 500 at the site."""
+        d = self.new_driver()
+        for entries in (5, True, "b.txt", {"Name": "b.txt"}):
+            answer = lambda request: json_response({"Entries": entries}) if request.path.endswith("/files/ls") else None
+            with self.subTest(entries=entries), self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+                d.list("/")
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if request.path.endswith("/files/ls") else None
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
+        listing = lambda request: (json_response({"Entries": [{"Name": "a.bin", "Type": 0, "Size": "1" * 5000, "Hash": ""}]})
+                                   if request.path.endswith("/files/ls") else None)
+        with self.fake.server.intercepting(listing):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("a.bin", None)])
+
+    def test_a_file_of_no_known_size(self):
+        """files/read reads to the end of the file, which the size from files/stat says: without one, a file was read
+        as empty, and complete."""
+        d = self.new_driver()
+        d.write("/b.txt", io.BytesIO(b"hello"), 5)
+        for case, size in (("none", {}), ("too many digits", {"Size": "1" * 5000}), ("below 0", {"Size": -5}),
+                           ("not a number", {"Size": "5 bytes"})):
+            stat = lambda request: (json_response({"Hash": "bafkreiabc", "Type": "file", **size})
+                                    if request.path.endswith("/files/stat") else None)
+            with self.subTest(case), self.fake.server.intercepting(stat), self.assertRaises(BackendError):
+                d.open("/b.txt").read()
+        self.assertEqual(d.open("/b.txt").read(), b"hello")
+
+    def test_a_cid_that_isnt_one(self):
+        """A CID is ASCII letters and digits: isalnum() alone takes "²" too, which went into the gateway's link."""
+        d = self.new_driver()
+        d.write("/b.txt", io.BytesIO(b"hello"), 5)
+        stat = lambda request: (json_response({"Hash": "bafkrei²", "Size": 5, "Type": "file"})
+                                if request.path.endswith("/files/stat") else None)
+        with self.fake.server.intercepting(stat):
+            self.assertIsNone(d.download_url("/b.txt", filename="b.txt"))
+        self.assertIsNotNone(d.download_url("/b.txt", filename="b.txt"))
+
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made the
+        storage source fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        errors = IPFSDriver.validate_config({"api_url": "http://127.0.0.1:5001", "token": "令牌ｔｏｋｅｎ"})
+        self.assertEqual(list(errors), ["token"])
 
 
 if __name__ == "__main__":

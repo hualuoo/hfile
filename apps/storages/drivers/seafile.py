@@ -33,7 +33,10 @@ Requests
     so that a raw newline may be in it (fileop.go formatJSONError, fileserver.go). 429 is Seahub's throttling,
     3000 calls a minute per user by default (settings.py); 520 an operation it refused; 442 a file above the
     server's max_upload_size, 443 an account out of space. Neither Seahub nor the file server redirects: a redirect
-    (a proxy's: an http address that must be https, a login page) is an error, as what was asked wasn't done.
+    (a proxy's: an http address that must be https, a login page) is an error, as what was asked wasn't done. A
+    call has http.CALL_SECONDS in all, its tries included, and its answer is read up to http.ANSWER_BYTES
+    (http.fetch()); an upload has no deadline, as it takes as long as its bytes do, nor have moves and copies (see
+    Limits).
 
 Changes
     Seafile renames a new folder, or what is moved or copied, whose name is taken ("a (1)"), so the target is
@@ -66,7 +69,6 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import itertools
-import json
 import re
 import secrets
 import threading
@@ -84,8 +86,10 @@ from ._cloud import (
     TokenCache,
     TTLCache,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
+    parse_json,
     parse_time,
     position,
     range_header,
@@ -121,10 +125,7 @@ def _address(value: Any) -> str:
 def _error_text(response: httpx.Response) -> str:
     """Seafile's message in an error answer that has been read: Seahub's {"error_msg"} or {"detail"}, the file
     server's {"error"} (with a raw newline, maybe) or its plain text."""
-    try:
-        answer = json.loads(response.text, strict=False)
-    except ValueError:
-        answer = None
+    answer = parse_json(response.text, strict=False)
     if isinstance(answer, dict):
         return short(answer.get("error_msg") or answer.get("detail") or answer.get("error") or "")
     if response.headers.get("content-type", "").startswith("text/plain"):
@@ -209,6 +210,8 @@ class SeafileDriver(StorageDriver):
         if not str(config.get("token") or "").strip():
             if not str(config.get("username") or "").strip() or not config.get("password"):
                 errors["username"] = gettext("Give the username and password, or the token.")
+        if (message := check_header(str(config.get("token") or "").strip(), gettext("Token"))):  # in a header
+            errors["token"] = message
         try:
             base = paths.clean(config.get("base_path") or "/")
         except InvalidPath as error:
@@ -223,8 +226,9 @@ class SeafileDriver(StorageDriver):
     def _log_in(self) -> tuple[str, float]:
         """TokenCache's refresh: the token of a login with the username and password."""
         try:
-            response = self._http.post(self._root + "/api2/auth-token/", data={
+            request = self._http.build_request("POST", self._root + "/api2/auth-token/", data={
                 "username": str(self.config.get("username") or "").strip(), "password": str(self.config.get("password") or "")})
+            response = http.fetch(self._http, request, service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         if 300 <= response.status_code < 400:
@@ -267,16 +271,21 @@ class SeafileDriver(StorageDriver):
 
     # -- requests
 
-    def _call(self, method: str, url: str, *, library: _Library | None = None, **kwargs: Any) -> httpx.Response:
+    def _call(self, method: str, url: str, *, library: _Library | None = None, slow: bool = False,
+              **kwargs: Any) -> httpx.Response:
         """A request of the API, logged in (again once, when the token is refused) and with the library opened
-        (again once, when Seafile asks for its password). DriverError for an error answer."""
+        (again once, when Seafile asks for its password), its answer read (http.fetch()). DriverError for an error
+        answer. It has http.CALL_SECONDS in all, its tries included; one Seafile may work on for long before it
+        answers (`slow`, see Limits in the module's docstring) has no deadline but httpx's for each read."""
         opened = False
         extra = kwargs.pop("headers", {})
+        ends = None if slow else time.monotonic() + http.CALL_SECONDS
         for attempt in range(3):
             token = self._current_token()
             headers = {"Authorization": f"Token {token}", "Accept": "application/json", **extra}
             try:
-                response = self._http.request(method, url, headers=headers, **kwargs)
+                request = self._http.build_request(method, url, headers=headers, **kwargs)
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             if 300 <= response.status_code < 400:
@@ -513,8 +522,10 @@ class SeafileDriver(StorageDriver):
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(head) + size + len(tail))}
         timeout = httpx.Timeout(http.TIMEOUT, connect=http.CONNECT_TIMEOUT, read=http.TIMEOUT + size / (1024 * 1024))
         try:
-            return self._http.post(link, params={"ret-json": 1}, headers=headers, timeout=timeout,
-                                   content=itertools.chain([head], exact_body(data, size), [tail]))
+            request = self._http.build_request("POST", link, params={"ret-json": 1}, headers=headers, timeout=timeout,
+                                               content=itertools.chain([head], exact_body(data, size), [tail]))
+            # No deadline: an upload takes as long as its bytes do, and its answer as long as said above.
+            return http.fetch(self._http, request, service=SERVICE, ends=None)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
 
@@ -612,7 +623,7 @@ class SeafileDriver(StorageDriver):
         if self._find(paths.join(folder, name)) is not None:  # Seafile would name it "name (1)"
             raise AlreadyExists()
         action = "sync-batch-copy-item" if copy else "sync-batch-move-item"
-        self._call("POST", f"{self._root}/api/v2.1/repos/{action}/", library=library, json={
+        self._call("POST", f"{self._root}/api/v2.1/repos/{action}/", library=library, slow=True, json={
             "src_repo_id": library.id, "src_parent_dir": parent, "src_dirents": [name],
             "dst_repo_id": target_library.id, "dst_parent_dir": target})
 

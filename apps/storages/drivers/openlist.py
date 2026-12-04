@@ -29,14 +29,18 @@ Requests
     Answers: {"code": 200, "message": "success", "data": ...}; another code is an error, whatever the
     HTTP status: 401 a refused token, 403 no permission (or a wrong folder password), 500 with a
     message such as "object not found" or "not a folder". An answer that isn't such JSON is a proxy's: a 413
-    refuses an upload as too large, the others are reported with their HTTP status.
+    refuses an upload as too large, the others are reported with their HTTP status. A call has http.CALL_SECONDS in
+    all, its tries included, and its answer is read up to http.ANSWER_BYTES (http.fetch()); an upload has no
+    deadline, as it takes as long as its bytes do, nor have moves and copies (see Changes).
 
 Changes
     Moving and copying within the server are its /api/fs/move and /api/fs/copy. Between two of its storages,
     and on a storage without a move or copy of its own, the server answers at once with tasks: they are
     asked about (/api/task/<move or copy>/info) until they are over, for at most `task_wait` seconds. A task
     that failed is a DriverError, one still running then a BackendError. The guest may not ask about tasks:
-    for it the answer is taken as it is, and such a move or copy may finish after the call returns.
+    for it the answer is taken as it is, and such a move or copy may finish after the call returns. Within one
+    of its storages the server moves or copies before it answers (its Local storage copies the files): these
+    calls have no deadline but httpx's for each read.
 
 Downloads
     /api/fs/list gives each file's "sign"; GET /d/<the account's base path><path>?sign=<sign> sends the file,
@@ -208,7 +212,8 @@ class OpenListDriver(StorageDriver):
         """A token of the account; AuthError for any answer but code 200 (see Login in the module's docstring)."""
         body = {"username": str(self.config.get("username") or "").strip(), "password": str(self.config.get("password") or "")}
         try:
-            response = self._http.post(self._root + self.login_path, json=body)
+            response = http.fetch(self._http, self._http.build_request("POST", self._root + self.login_path, json=body),
+                                  service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         answer = self._answer(response)
@@ -249,8 +254,11 @@ class OpenListDriver(StorageDriver):
         return DriverError(gettext("%(service)s refused this (%(code)s): %(message)s") % {"service": SERVICE, "code": code, "message": message})
 
     def _call(self, api: str, body: Mapping[str, Any] | None = None, *, method: str = "POST",
-              params: Mapping[str, str] | None = None) -> Any:
-        """The "data" of an API call with the account's token; DriverError for an answer whose code isn't 200."""
+              params: Mapping[str, str] | None = None, slow: bool = False) -> Any:
+        """The "data" of an API call with the account's token; DriverError for an answer whose code isn't 200. It has
+        http.CALL_SECONDS in all, its tries included; one the server may work on for long before it answers (`slow`,
+        see Changes in the module's docstring) has no deadline but httpx's for each read."""
+        ends = None if slow else time.monotonic() + http.CALL_SECONDS
         for attempt in range(2):
             headers = {}
             token = None
@@ -258,8 +266,9 @@ class OpenListDriver(StorageDriver):
                 token = self._fixed or self._tokens.get()
                 headers["Authorization"] = token
             try:
-                response = self._http.request(method, self._root + api, json=dict(body or {}) if method == "POST" else None,
-                                              params=params, headers=headers)
+                request = self._http.build_request(method, self._root + api, json=dict(body or {}) if method == "POST" else None,
+                                                   params=params, headers=headers)
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             answer = self._answer(response)
@@ -458,8 +467,10 @@ class OpenListDriver(StorageDriver):
                 token = self._fixed or self._tokens.get()
                 headers["Authorization"] = token
             try:
-                response = self._http.put(self._root + "/api/fs/put", content=exact_body(data, size), headers=headers,
-                                          timeout=timeout)
+                request = self._http.build_request("PUT", self._root + "/api/fs/put", content=exact_body(data, size),
+                                                   headers=headers, timeout=timeout)
+                # No deadline: an upload takes as long as its bytes do, and its answer as long as said above.
+                response = http.fetch(self._http, request, service=SERVICE, ends=None)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             answer = self._answer(response)
@@ -534,7 +545,7 @@ class OpenListDriver(StorageDriver):
         if self._existing(paths.join(folder, name)) is not None:
             raise AlreadyExists()
         data = self._call("/api/fs/copy" if copy else "/api/fs/move",
-                          {"src_dir": self._remote(parent), "dst_dir": self._remote(folder), "names": [name]})
+                          {"src_dir": self._remote(parent), "dst_dir": self._remote(folder), "names": [name]}, slow=True)
         self._wait("copy" if copy else "move", data)
 
     def move(self, path: str, folder: str) -> None:
