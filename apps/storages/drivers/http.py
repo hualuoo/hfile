@@ -227,9 +227,11 @@ def fetch(client: httpx.Client, request: httpx.Request, *, service: str, ends: f
 
 
 def _read(response: httpx.Response, body: bytes) -> httpx.Response:
-    """An answer with the status and headers of `response`, a streamed one, and `body`, what was read of it."""
-    headers = [(name, value) for name, value in response.headers.multi_items()
-               if name.lower() not in ("content-encoding", "content-length", "transfer-encoding")]  # of the body as sent
+    """An answer with the status and headers of `response`, a streamed one, and `body`, what was read of it. The
+    headers go over as the bytes that came: given as text, httpx encodes them in ASCII again, and a value with a byte
+    above 127 (UTF-8 from some servers and proxies) failed the call with UnicodeEncodeError, a 500 at the site."""
+    skipped = (b"content-encoding", b"content-length", b"transfer-encoding")  # of the body as sent
+    headers = [(name, value) for name, value in response.headers.raw if name.lower() not in skipped]
     return httpx.Response(response.status_code, headers=headers, content=body, request=response.request)
 
 

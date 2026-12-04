@@ -104,13 +104,17 @@ class CNBReleasesDriver(GitHubReleasesDriver):
         base = f"{self.api_root}/{self._repo_path(mount)}"
         if not self._all:
             try:
-                answers = [json_or_none(self._get(base + "/-/releases/latest", None))]
+                latest = json_or_none(self._get(base + "/-/releases/latest", None))
             except NotFound:  # no release yet (or no such repository: told apart here)
                 try:
                     self._get(base, mount)
                 except AuthError:  # /{repo} needs repo-basic-info:r; its releases answered: there is none yet
                     pass
                 answers = []
+            else:
+                if not isinstance(latest, dict):  # a page in the way (a captive portal's, with 200): it was no release
+                    raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
+                answers = [latest]
         else:
             answers = []
             for page in range(1, self.max_pages + 1):

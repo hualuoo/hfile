@@ -220,13 +220,14 @@ def _folder_page(url: httpx.URL) -> tuple[str, str] | None:
 
 def _send(client: httpx.Client, method: str, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> httpx.Response:
     """client's request, sent once more after a short Retry-After when SharePoint throttles it (429, 503). An answer
-    that isn't `stream`ed is read whole (http.fetch()), the two tries and the wait between them in http.CALL_SECONDS."""
+    that isn't `stream`ed is read whole (http.fetch()), the two tries and the wait between them in http.CALL_SECONDS:
+    a wait that would go past it isn't made, the throttling is the answer."""
     ends = None if stream else time.monotonic() + http.CALL_SECONDS
     for attempt in range(2):
         request = client.build_request(method, url, **kwargs)
         response = client.send(request, stream=True) if stream else http.fetch(client, request, service=SERVICE, ends=ends)
         wait = retry_after(response) if response.status_code in (429, 503) and not attempt else None
-        if wait is None:
+        if wait is None or (ends is not None and time.monotonic() + wait >= ends):
             break
         http.drain(response)
         time.sleep(wait)

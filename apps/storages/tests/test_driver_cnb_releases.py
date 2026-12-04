@@ -168,6 +168,21 @@ class CNBReleasesTests(FakeMixin, unittest.TestCase):
             with self.subTest(assets=assets), self.fake.server.intercepting(answer):
                 self.assertEqual(self.new_driver("o/r").list("/"), [])
 
+    def test_a_latest_release_that_cant_be_read(self):
+        """GitHub Releases' check, which CNB's own _releases missed: a latest release that isn't a JSON object (a captive
+        portal's page answered with 200, JSON nested too deeply, a bare string) was no release, so the folder showed
+        empty, 测试连接 passed and the empty folder stayed in the cache."""
+        self.fake.add_repo("o/r")
+        for body in (b"<html>Log in to the network</html>", b"[" * 20000 + b"]" * 20000, b'"v1"'):
+            answer = lambda request, body=body: (Response(200, body, {"Content-Type": "application/json"})
+                                                 if request.path.endswith("/-/releases/latest") else None)
+            with self.subTest(body=body[:20]), self.fake.server.intercepting(answer):
+                d = self.new_driver("o/r")
+                with self.assertRaises(BackendError):
+                    d.list("/")
+                with self.assertRaises(BackendError):
+                    d.check()
+
     def test_a_token_that_cant_be_sent(self):
         """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made every
         request fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""

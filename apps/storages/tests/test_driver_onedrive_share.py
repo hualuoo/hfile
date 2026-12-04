@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 import httpx
+from django.utils.translation import gettext
 
 from apps.storages.drivers import http
 from apps.storages.drivers.base import AuthError, BackendError, DriverError, NotADirectory, NotFound
@@ -211,6 +212,21 @@ class OneDriveShareTests(FakeMixin, unittest.TestCase):
         self.fake.throttled = {"download": "120"}  # longer than is waited for: an error at once
         with self.assertRaises(BackendError):
             d.open("/sub/b.txt")
+
+    def test_no_wait_past_the_deadline(self):
+        """A Retry-After longer than the call has left isn't waited out: the throttling is the answer. It was waited out,
+        and the try after it was too late to be sent: the admin was told SharePoint didn't answer in time."""
+        d = self.new_driver()
+        self.assertEqual(self.names(d, "/"), ["a.txt", "sub"])  # the link opened before the call
+        self.fake.throttled = {"render": "3"}
+        with mock.patch.object(http, "CALL_SECONDS", 1), \
+                mock.patch("apps.storages.drivers.onedrive_share.time", wraps=time) as clock, \
+                self.assertRaises(BackendError) as caught:
+            d.list("/sub")
+        clock.sleep.assert_not_called()
+        self.assertEqual(self.fake.throttled, {})
+        self.assertEqual(caught.exception.message, gettext("%(service)s is rate-limiting: too many requests. Please try "
+                                                           "again later.") % {"service": "SharePoint"})
 
     def test_settings(self):
         check = OneDriveShareDriver.validate_config

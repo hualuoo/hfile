@@ -550,6 +550,15 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(answer.json(), {"items": [], "next": None})
         self.assertNotIn("content-encoding", answer.headers)
 
+    def test_a_header_not_in_ascii(self):
+        """A header value with bytes above 127, UTF-8 here as some servers and proxies send: it comes as it was. It was
+        given to httpx again as text, which httpx encodes in ASCII: UnicodeEncodeError, a 500 at the site."""
+        note = "中文".encode().decode("latin-1")  # the fake server writes headers in Latin-1: these are UTF-8's bytes
+        reply = lambda request: Response(200, self.WORDS, {"Content-Type": "application/json", "X-Note": note})
+        with self.server.intercepting(reply):
+            answer = self.fetch("/items")
+        self.assertEqual((answer.json(), answer.headers["x-note"]), ({"items": [], "next": None}, "中文"))
+
     def test_a_slow_answer(self):
         started = time.monotonic()
         with self.assertRaises(BackendError) as caught:
