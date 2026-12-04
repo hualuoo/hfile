@@ -2646,6 +2646,10 @@ msgid "A folder name can't contain / (nested folders can't be created at once)"
 msgstr "文件夹名称不能包含 / (不支持多级创建)"
 
 #: apps/files/service.py apps/storages/access.py apps/uploads/service.py
+msgid "This storage source is read-only."
+msgstr "这个存储源是只读的。"
+
+#: apps/files/service.py apps/storages/access.py apps/uploads/service.py
 #: apps/uploads/views.py
 #, python-format
 msgid "You don't have the \"%(label)s\" permission."
@@ -7562,10 +7566,6 @@ msgid ""
 "The shared folder is no longer within what the person who shared it can "
 "access."
 msgstr "分享的文件夹已经不在分享者能访问的范围里了。"
-
-#: apps/storages/access.py
-msgid "This storage source is read-only."
-msgstr "这个存储源是只读的。"
 
 #: apps/storages/access.py
 msgid "Files can't be uploaded to this storage source."

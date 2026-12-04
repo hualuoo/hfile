@@ -86,7 +86,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/v1/storages/` | 自己能用的存储源，按顺序：`key`、`name`、`type`、`type_label`、`icon`、`show_in_nav`（管理员有没有把它放进左侧栏）、`gallery_default`、`capabilities`（能不能拖动进度、移动、复制、写入（`write`，只读的存储源是 false）……）、`permissions`；没有参数，也没有根目录 |
-| POST | `/api/v1/storages/<别名>/unlock/` | 输入目录密码 `{"path"（或 "rule"）, "password", "remember"}`，成功回答 200；密码不对 403 `password_wrong`，太频繁 429 `password_throttled`；不可访问的文件夹（过滤规则）403 `inaccessible`，不试密码（有「忽略隐藏」的除外）；按 `rule` 解锁只认这个人够得着的规则，别的 404 `rule_not_found` |
+| POST | `/api/v1/storages/<别名>/unlock/` | 输入目录密码 `{"path"（或 "rule"）, "password", "remember"}`，成功回答 200；密码不对 403 `password_wrong`，太频繁 429 `password_throttled`；不可访问的文件夹（过滤规则；按 `rule` 解锁时看规则所在的文件夹：表达式本身，有通配符时是第一个通配符前面的那一层）403 `inaccessible`，不试密码（有「忽略隐藏」的除外）；按 `rule` 解锁只认这个人够得着的规则，别的 404 `rule_not_found` |
 | DELETE | `/api/v1/storages/unlocks/` | 忘掉这个浏览器输过的目录密码（「清理密码文件夹缓存」） |
 
 上传（不用登录：没登录时按匿名用户的权限；会话属于建它的用户，匿名用户的还属于建它的浏览器，别人的会话一律 404。`apps/uploads/views.py` 开头有完整说明）：

@@ -381,8 +381,6 @@ class ThreadedSaveTests(FakeTypeMixin, TransactionTestCase):
             except Exception as error:  # noqa: BLE001
                 errors.append(error)
             finally:
-                from django.db import connection
-
                 connection.close()
 
         threads = [threading.Thread(target=worker) for _ in range(6)]

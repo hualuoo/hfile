@@ -197,7 +197,10 @@ class StorageCheckView(AdminView):
 
     def post(self, request, pk):
         storage = get_object_or_404(StorageSource, pk=pk)
-        service.recheck(storage)
+        try:
+            service.recheck(storage)
+        except service.ActionError as err:
+            return _error(err)
         return Response(storage_data(storage))
 
 

@@ -492,6 +492,15 @@ class ApiErrorTests(APITestCase):
                          (415, {"detail": "请求的内容要用 JSON（application/json）或表单（multipart/form-data）发送。"}))
         self.assertEqual(self.client.get("/api/v1/nothing-here/").status_code, 404)
 
+    def test_a_401_names_how_to_log_in(self):
+        """RFC 9110: a 401 has a WWW-Authenticate challenge (apps/core/auth.py's Session); putting DRF's message into
+        plain Chinese must not lose it."""
+        for url in ("/api/v1/users/me/password/", "/api/v1/manage/users/"):
+            with self.subTest(url=url):
+                r = self.client.get(url)
+                self.assertEqual((r.status_code, r.json()), (401, {"detail": "请先登录。"}))
+                self.assertEqual(r.get("WWW-Authenticate"), "Session")
+
     def test_drf_and_djangos_messages_in_plain_chinese_too(self):
         """TEXT-02: 「No data provided」 for a body of null; 「无效数据。期待为字典类型，得到的是 list 。」, Python's name of
         the type, for one that isn't an object; Django's 「不允许是用空字符串。」 (a mistranslation) for NUL; DRF's

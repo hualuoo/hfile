@@ -173,7 +173,9 @@ def api_exception_handler(exc, context):
         exc = exceptions.Throttled(None, ngettext("Too many requests. Please try again in %(wait)s second.", "Too many requests. Please try again in %(wait)s seconds.", wait) % {"wait": wait} if wait else _("Too many requests. Please try again later."))
         exc.wait = wait  # the Retry-After header
     elif type(exc) in PLAIN and str(exc.detail) == str(type(exc).default_detail):
-        exc = type(exc)(PLAIN[type(exc)])
+        # In place, not a new exception: APIView.handle_exception() put a 401's WWW-Authenticate challenge on this
+        # one (auth_header), which RFC 9110 requires.
+        exc.detail = ErrorDetail(str(PLAIN[type(exc)]), exc.detail.code)
     response = exception_handler(exc, context)
     if response is not None and csrf_failed:
         response.data["code"] = "csrf_failed"

@@ -465,7 +465,8 @@
     });
     if (created) {
       toast(created.enabled || !item.enabled ? interpolate(gettext('Copied as "%(name)s"'), { name: created.name }, true)
-        : interpolate(gettext('Copied as "%(name)s". It\'s disabled: two storage sources can\'t share a 115 token, so scan to log in again in its settings, then enable it.'), { name: created.name }, true));
+        : created.type === 'open115' ? interpolate(gettext('Copied as "%(name)s". It\'s disabled: two storage sources can\'t share a 115 token, so scan to log in again in its settings, then enable it.'), { name: created.name }, true)
+        : interpolate(gettext('Copied as "%(name)s". It\'s disabled: two storage sources of this type can\'t share tokens, so click "Authorize" in its settings, then enable it.'), { name: created.name }, true));
       show();
     }
   }

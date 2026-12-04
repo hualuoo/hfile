@@ -372,3 +372,15 @@ class UnlockReachTests(PasswordCase):
         self.assertRefused(self.vunlock(self.anon, self.share, "/docs/sub", "nope"), 403, "inaccessible")
         response = self.unlock(self.as_alice, "/docs/sub", "nope")
         self.assertRefused(response, 403, "inaccessible", "a password oracle on a folder alice can't open")
+
+    def test_unlocking_an_inaccessible_folder_by_the_rules_id(self):
+        """Account and share requests enforce the same access rule before checking a folder password."""
+        from apps.storages.models import FilterMode
+
+        self.hide("/docs/sub", FilterMode.INACCESSIBLE)
+        for password in ("nope", "pw1"):
+            with self.subTest(password=password):
+                self.assertRefused(self.unlock(self.as_alice, rule=self.rule.pk, password=password), 403, "inaccessible")
+                self.assertRefused(self.vunlock(self.anon, self.share, rule=self.rule.pk, password=password), 403,
+                                   "inaccessible")
+        self.assertRefused(self.list_(self.as_alice, "/docs/sub"), 403, "inaccessible")

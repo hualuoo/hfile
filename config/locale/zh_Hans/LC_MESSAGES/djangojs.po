@@ -4485,6 +4485,14 @@ msgstr ""
 
 #: apps/storages/static/storages/js/manage_storages.js
 msgid ""
+"Copied as \"%(name)s\". It's disabled: two storage sources of this type "
+"can't share tokens, so click \"Authorize\" in its settings, then enable it."
+msgstr ""
+"已复制为「%(name)s」。它停用着：这种存储源的令牌不能两个存储源共用，请到它的"
+"设置里重新点「授权」，再启用。"
+
+#: apps/storages/static/storages/js/manage_storages.js
+msgid ""
 "This program doesn't know this storage source's type (%(type)s), or its "
 "driver can't load."
 msgstr "这个存储源的类型（%(type)s）这个程序不认识，或者它的驱动加载不了。"

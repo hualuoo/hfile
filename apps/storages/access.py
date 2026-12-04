@@ -772,10 +772,14 @@ class Access:
         if rule_id is not None:
             # Only a rule that may decide somewhere the actor can reach: inside his root, or in a share
             # inside the entries it holds. Not a way to try the passwords of other folders.
-            rule = next((rule for rule, glob in self.rules.passwords
-                         if rule.pk == rule_id and self._reaches(glob)), None)
-            if rule is None:
+            found = next(((rule, glob) for rule, glob in self.rules.passwords
+                          if rule.pk == rule_id and self._reaches(glob)), None)
+            if found is None:
                 raise AccessDenied(RULE_NOT_FOUND, _("There is no such password rule; the administrator may have just changed it. Please refresh and try again."), status=404)
+            rule, glob = found
+            # Nor of a folder that can't be opened, as by its path below: the one the rule is tied to.
+            if not self.bypass_filters and filter_state(self.rules, self._tied_to(glob))["inaccessible"]:
+                raise AccessDenied(INACCESSIBLE, _("This location can't be opened."))
         else:
             self._confined(path)
             # A folder that can't be opened has no password to try (unless the actor sees through filters).
@@ -804,6 +808,14 @@ class Access:
             return glob.may_cover_within(canonical(self.root))
         return any(glob.may_cover_within(canonical(path)) if is_dir else glob.covers(canonical(path))
                    for path, is_dir in entries)
+
+    @staticmethod
+    def _tied_to(glob) -> str:
+        """The folder a rule is tied to, canonical: its expression without wildcards, else the folder its part before
+        the first wildcard is in ("/a/b*/c" -> "/a", "**/x" -> "/"). Whatever the rule covers is there or below."""
+        if glob.literal == glob.pattern:
+            return glob.pattern
+        return glob.literal.rpartition("/")[0] or "/"
 
     def readme(self, folder: str):
         """The readme rule for a folder (storage path): the first whose expression matches the folder,

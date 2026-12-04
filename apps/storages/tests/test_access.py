@@ -930,3 +930,23 @@ class UnlockReachEdgeTests(PolicyTestCase):
         self.assertEqual(access.password_wait(a.request), 0)  # nothing was tried
         self.grant(self.alice, [*EVERYTHING, "ignore_hidden"])
         self.assertIsNotNone(self.open(self.alice).unlock("/locked", password="pw"))
+
+    def test_nor_by_the_rules_id(self):
+        """AT:F4: by its id, a rule tied to a folder that can't be opened (its expression, or the folder above its
+        first wildcard) is refused as by the folder's path, before its password is compared."""
+        self.rule(FilterRule, "/locked", mode=FilterMode.INACCESSIBLE)
+        exact = self.rule(FolderPassword, "/locked", password="pw")
+        inside = self.rule(FolderPassword, "/locked/a*/b", password="pw", position=1)
+        anywhere = self.rule(FolderPassword, "**/vault", password="pw", position=2)
+        a = self.open(self.alice)
+        for rule in (exact, inside):
+            for password in ("nope", "pw"):
+                self.denied(access.INACCESSIBLE, a.unlock, password=password, rule_id=rule.pk)
+        self.assertEqual(access.password_wait(a.request), 0)  # nothing was tried
+        self.assertEqual(a.unlock(password="pw", rule_id=anywhere.pk), anywhere)  # it may decide elsewhere
+        share = self.open(request=self.request(), actor=access.share_actor(self.alice, "/"))
+        self.denied(access.INACCESSIBLE, share.unlock, password="pw", rule_id=exact.pk)
+        self.grant(self.alice, [*EVERYTHING, "ignore_hidden"])
+        self.assertEqual(self.open(self.alice).unlock(password="pw", rule_id=exact.pk), exact)
+        share = self.open(request=self.request(), actor=access.share_actor(self.alice, "/"))
+        self.denied(access.INACCESSIBLE, share.unlock, password="pw", rule_id=exact.pk)  # never in a share

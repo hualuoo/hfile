@@ -222,6 +222,24 @@ class AuthorizationTests(FakeTypeMixin, BrowserTestCase):
         self.assertClean(page)
 
 
+class CopyTests(BrowserTestCase):
+    def test_a_copy_to_authorize_again(self):
+        # Baidu's refresh token works once: the copy is made without the tokens, disabled, and the message says to
+        # authorize it (it said to scan for a 115 token whatever the type was).
+        admin = User.objects.create_superuser("boss", password="pw-boss-2026")
+        StorageSource.objects.create(key="bd", name="Baidu", type="baidu-netdisk", config=config.encode(
+            driver_class("baidu-netdisk"), {"app_key": "k", "secret_key": "s", "base_path": "/apps/hfile",
+                                            "access_token": "a", "refresh_token": "r", "token_expires_at": 9}))
+        page = self.open(self.new_context(user=admin), "/manage/#storages")
+        page.get_by_role("button", name="更多操作：Baidu").click()
+        page.get_by_role("menuitem", name="复制").click()
+        page.get_by_role("dialog").get_by_role("button", name="复制").click()
+        expect(page.locator("#snackbar .snackbar-text")).to_have_text(
+            "已复制为「Baidu 副本」。它停用着：这种存储源的令牌不能两个存储源共用，请到它的设置里重新点「授权」，再启用。")
+        self.assertFalse(StorageSource.objects.get(key="bd-copy").enabled)
+        self.assertClean(page)
+
+
 class RuleTesterTests(BrowserTestCase):
     def test_a_wrong_root(self):
         # API-15: the rule test's 用户的根目录 has errors of its own, and says they are its. A wrong root was

@@ -397,6 +397,7 @@
     ],
     "Copied as \"%(name)s\"": "\u5df2\u590d\u5236\u4e3a\u300c%(name)s\u300d",
     "Copied as \"%(name)s\". It's disabled: two storage sources can't share a 115 token, so scan to log in again in its settings, then enable it.": "\u5df2\u590d\u5236\u4e3a\u300c%(name)s\u300d\u3002\u5b83\u505c\u7528\u7740\uff1a115 \u7684\u4ee4\u724c\u4e0d\u80fd\u4e24\u4e2a\u5b58\u50a8\u6e90\u5171\u7528\uff0c\u8bf7\u5230\u5b83\u7684\u8bbe\u7f6e\u91cc\u91cd\u65b0\u626b\u7801\u767b\u5f55\uff0c\u518d\u542f\u7528\u3002",
+    "Copied as \"%(name)s\". It's disabled: two storage sources of this type can't share tokens, so click \"Authorize\" in its settings, then enable it.": "\u5df2\u590d\u5236\u4e3a\u300c%(name)s\u300d\u3002\u5b83\u505c\u7528\u7740\uff1a\u8fd9\u79cd\u5b58\u50a8\u6e90\u7684\u4ee4\u724c\u4e0d\u80fd\u4e24\u4e2a\u5b58\u50a8\u6e90\u5171\u7528\uff0c\u8bf7\u5230\u5b83\u7684\u8bbe\u7f6e\u91cc\u91cd\u65b0\u70b9\u300c\u6388\u6743\u300d\uff0c\u518d\u542f\u7528\u3002",
     "Copied as %(username)s (no password yet).": "\u5df2\u590d\u5236\u4e3a %(username)s\uff08\u8fd8\u6ca1\u6709\u5bc6\u7801\uff09\u3002",
     "Copied as %(username)s.": "\u5df2\u590d\u5236\u4e3a %(username)s\u3002",
     "Copied to the clipboard.": "\u5df2\u590d\u5236\u5230\u526a\u8d34\u677f\u3002",

@@ -2,7 +2,9 @@
 新建文件夹 and folder passwords checked for all of them before any is made, a file in the way."""
 
 import json
+from unittest import mock
 
+from apps.storages.drivers.local import LocalDriver
 from apps.storages.models import FilterMode, FilterRule, FolderPassword
 
 from .base import API, EVERYTHING, UploadTestCase
@@ -52,6 +54,14 @@ class FolderTests(UploadTestCase):
         # Also when everything exists: the answer would tell what is there.
         (self.root / "a").mkdir()
         self.assertCode(self.make(["a"]), 403, "permission_denied")
+
+    def test_not_on_a_read_only_storage(self):
+        """Nobody has 新建文件夹 there: it says so (「这个存储源是只读的。」), not that the user lacks the permission."""
+        with mock.patch.object(LocalDriver, "can_write", False):
+            answer = self.make(["a"])
+        self.assertCode(answer, 403, "permission_denied")
+        self.assertEqual(answer.json()["detail"], "这个存储源是只读的。")
+        self.assertFalse((self.root / "a").exists())
 
     def test_no_answer_about_places_the_actor_may_not_go(self):
         """The policy comes before any lookup: inside a locked folder, existing and missing names get

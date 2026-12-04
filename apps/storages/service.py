@@ -387,10 +387,12 @@ def delete(storage: StorageSource) -> None:
     instances.forget(storage.pk)
 
 
-# Tokens that a storage can't share with a copy of it: 115 replaces its refresh token on every refresh and
-# the old one stops working, so two storages with the same one would lock each other out. A copy starts
-# without them (and disabled): the admin logs in again on it.
-UNSHARED_SECRETS = {"open115": ("access_token", "refresh_token", "token_expires_at")}
+# Tokens that a storage can't share with a copy of it: 115, Alipan and Baidu replace the refresh token on every
+# refresh and the old one stops working (Yandex gives a new one too, and doesn't say that the old one still
+# works), so two storages with the same one would lock each other out. A copy starts without them (and
+# disabled): the admin logs in again on it.
+UNSHARED_SECRETS = {type_: ("access_token", "refresh_token", "token_expires_at")
+                    for type_ in ("open115", "alipan-open", "baidu-netdisk", "yandex-disk")}
 
 
 def copy(storage: StorageSource, *, key: str, name: str) -> StorageSource:

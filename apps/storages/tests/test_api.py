@@ -588,6 +588,28 @@ class EditTests(ApiTestCase):
         plain, _ = config.decode(cls, StorageSource.objects.get(pk=source.pk).config)
         self.assertEqual(plain["refresh_token"], "r")  # the source keeps its own
 
+    def test_nor_do_copies_of_other_types_that_renew_the_refresh_token(self):
+        """Baidu and Alipan replace the refresh token on every refresh and the old one stops working, Yandex gives a
+        new one too: as with 115, a copy with the same tokens would lock the source out, or be locked out by it."""
+        from apps.storages.drivers import driver_class
+
+        tokens = {"access_token": "a", "refresh_token": "r", "token_expires_at": 9}
+        for type_, app, secret in (("baidu-netdisk", {"app_key": "k"}, "secret_key"),
+                                   ("alipan-open", {"client_id": "c", "drive": "resource"}, "client_secret"),
+                                   ("yandex-disk", {"client_id": "c"}, "client_secret")):
+            with self.subTest(type_):
+                cls = driver_class(type_)
+                source = StorageSource.objects.create(key=f"s-{type_}", name=type_, type=type_, config=config.encode(
+                    cls, {**app, secret: "s", **tokens}))
+                response = self.client.post(f"{API}manage/storages/{source.pk}/copy/", {"key": f"c-{type_}", "name": "副本"},
+                                            format="json")
+                self.assertEqual(response.status_code, 201, response.json())
+                data = response.json()
+                self.assertFalse(data["enabled"])
+                self.assertEqual(data["secrets"], {secret: "set", **{key: "unset" for key in tokens}})
+                plain, _ = config.decode(cls, StorageSource.objects.get(pk=source.pk).config)
+                self.assertEqual(plain["refresh_token"], "r")
+
     def test_sort(self):
         second = self.create("second")
         third = self.create("third")
@@ -893,6 +915,12 @@ class UnusableSettingsTests(ApiTestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("启动不了", r.json()["detail"])
         self.assertFalse(StorageSource.objects.get(pk=self.storage.pk).enabled)
+        # 检查连接 on it (still disabled: a temporary instance) says the same, not a 500 (S2-1017:U02).
+        with mock.patch.object(FakeDriver, "__init__", side_effect=TypeError("'<' not supported")), \
+                self.assertLogs("hfile.storages", "ERROR"):
+            r = self.client.post(self.url + "check/", {}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("启动不了", r.json()["detail"])
 
 
 class RuleApiTests(ApiTestCase):

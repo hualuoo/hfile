@@ -442,6 +442,8 @@ def _same_folder(access, source: str, folder: str) -> bool:
 def _require(access, operation: str) -> None:
     """The operation's permission, for the whole request (the same for every item)."""
     if not access.may(operation):
+        if access.read_only:  # nobody has it there: said as access.check() says it
+            raise AccessDenied(policy.PERMISSION_DENIED, gettext("This storage source is read-only."), permission=operation)
         label = {MOVE: gettext("Move"), COPY: gettext("Copy"), DELETE: gettext("Delete"), RENAME: gettext("Rename")}[operation]
         raise AccessDenied(policy.PERMISSION_DENIED, gettext("You don't have the \"%(label)s\" permission.") % {"label": label}, permission=operation)
 

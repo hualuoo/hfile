@@ -808,8 +808,10 @@ def make_folders(request, *, storage: str, folder: str | None, folders: list[str
     fine; a file in the way is an error for that folder and those below it."""
     access = policy.open_storage(request, storage)
     if not access.has(Permission.NEW_FOLDER):
-        raise AccessDenied(policy.PERMISSION_DENIED, _("You don't have the \"%(label)s\" permission.") % {"label": Permission.NEW_FOLDER.label},
-                           permission=Permission.NEW_FOLDER)
+        # On a storage that can only be read nobody has it: said as access.check() says it.
+        message = (_("This storage source is read-only.") if access.read_only
+                   else _("You don't have the \"%(label)s\" permission.") % {"label": Permission.NEW_FOLDER.label})
+        raise AccessDenied(policy.PERMISSION_DENIED, message, permission=Permission.NEW_FOLDER)
     try:
         ordered = folder_tree(folders)
         base = access.path(folder)

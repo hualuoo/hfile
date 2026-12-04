@@ -14,6 +14,7 @@ from apps.files import signals
 from apps.files.service import iso, natural_key, sort_entries
 from apps.siteconf.models import SiteSettings
 from apps.storages.drivers.base import Entry
+from apps.storages.drivers.local import LocalDriver
 from apps.storages.models import FilterMode
 
 from .helpers import API, EVERYTHING, NOT_DISK, FilesTestCase
@@ -453,6 +454,20 @@ class OperationTests(FilesTestCase):
             with self.subTest(what=what):
                 response = self.post(what, body)
                 self.assertEqual((response.status_code, self.code(response)), (403, "permission_denied"))
+        self.assertTrue((self.root / "top.txt").exists())
+
+    def test_a_read_only_storage_says_so(self):
+        """features.md: on a storage that can only be read, a change is refused with 「这个存储源是只读的。」 (as
+        access.check() says it), not as if the user lacked the permission."""
+        with mock.patch.object(LocalDriver, "can_write", False):
+            for what, body in (("mkdir", {"path": "/", "name": "n"}), ("rename", {"path": "/", "name": "top.txt", "new_name": "x"}),
+                               ("move", {"path": "/", "names": ["top.txt"], "target": "/docs"}),
+                               ("copy", {"path": "/", "names": ["top.txt"], "target": "/docs"}),
+                               ("delete", {"path": "/", "names": ["top.txt"]})):
+                with self.subTest(what=what):
+                    response = self.post(what, body)
+                    self.assertEqual((response.status_code, self.code(response), response.json()["detail"]),
+                                     (403, "permission_denied", "这个存储源是只读的。"))
         self.assertTrue((self.root / "top.txt").exists())
 
     def test_csrf_is_checked_for_visitors_too(self):
