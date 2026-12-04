@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import urllib.parse
 
+import idna
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils.translation import gettext as _, gettext_lazy, ngettext, ngettext_lazy
 from rest_framework import serializers
@@ -74,8 +77,32 @@ def key_problem(key: str, *, storage_id: int | None = None) -> str:
     return ""
 
 
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _domain_name_or_ip(host: str) -> bool:
+    """Whether `host` (urlsplit's hostname: lower case, an IPv6 address without its brackets) is an IP address or a
+    domain name, one in another script as browsers write it (UTS #46: punycode)."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if not host.isascii():
+        try:
+            host = idna.encode(host, uts46=True).decode("ascii")
+        except UnicodeError:  # idna's errors are UnicodeErrors
+            return False
+    labels = host.split(".")
+    # A last label of digits only isn't a domain: browsers read 1.2.3.999 as an IPv4 address, a wrong one.
+    return len(host) <= 253 and not labels[-1].isdigit() and all(_LABEL.fullmatch(label) for label in labels)
+
+
 def clean_domain(value: str) -> str:
-    """A download domain: "" or an http(s) address, without a query; no trailing "/"."""
+    """A download domain: "" or an http(s) address, without a query; no trailing "/". Its origin goes into the
+    CSP of the storage's pages (apps.files.transfer.media_sources), so its host is a domain name or an IP
+    address and nothing else: a ";" or "," there would add a directive (sandbox: no script runs) or a second
+    policy to the header."""
     text = (value or "").strip()
     if not text:
         return ""
@@ -92,6 +119,8 @@ def clean_domain(value: str) -> str:
         raise serializers.ValidationError(_("The address can't have a username, password, ? or #."))
     if any(ch.isspace() for ch in text):
         raise serializers.ValidationError(_("The address can't contain spaces."))
+    if not _domain_name_or_ip(split.hostname):
+        raise serializers.ValidationError(_("The domain in the address is wrong: it should be a domain name or an IP address, like https://dl.example.com."))
     del port
     return text.rstrip("/")
 

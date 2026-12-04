@@ -1,17 +1,23 @@
-from functools import cached_property
+import operator
+from functools import cached_property, reduce
 
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.forms import AdminAuthenticationForm
 from django.contrib.admin.utils import unquote
+from django.contrib.auth.admin import GroupAdmin as DjangoGroupAdmin
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
-from django.contrib.auth.forms import UserChangeForm, UserCreationForm
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.contrib.auth.forms import AdminUserCreationForm, UserChangeForm
+from django.contrib.auth.models import Group
+from django.core.exceptions import ValidationError
+from django.utils.text import smart_split, unescape_string_literal
 from django.utils.translation import gettext as _, gettext_lazy, ngettext
 
 from apps.captchas import service as captchas
 from apps.captchas.models import Scene
 from apps.captchas.serializers import ANSWER_INPUT_MAX
+from apps.core.exceptions import ShownPermissionDenied
+from apps.core.filters import contains
 from apps.core.throttles import login_allowed
 from apps.ipgeo.lookup import shown
 
@@ -82,8 +88,12 @@ admin.site.site_header = admin.site.site_title = gettext_lazy("HFile admin")
 admin.site.index_title = gettext_lazy("Manage")
 
 
-class HFileUserCreationForm(UserCreationForm):
-    class Meta(UserCreationForm.Meta):
+class HFileUserCreationForm(AdminUserCreationForm):
+    """The Django admin's form for a new user: Django's admin one, for its usable_password field, which
+    UserAdmin.add_fieldsets shows. Password-based login turned off there gives the account an unusable
+    password, as adding a user on /manage/ without a password does. The username is checked as everywhere."""
+
+    class Meta(AdminUserCreationForm.Meta):
         model = User
         fields = ("username",)
 
@@ -142,8 +152,29 @@ def admin_change_problem(actor, target, values):
     return ""
 
 
+class SiteSearchMixin:
+    """For a ModelAdmin: Django's search, each word ("quoted words" together) in one of search_fields, by the site's
+    rule for text filters (apps.core.filters.contains) instead of icontains: the same on SQLite and MySQL."""
+
+    def get_search_results(self, request, queryset, search_term):
+        fields = self.get_search_fields(request)
+        for bit in smart_split(search_term):
+            if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                bit = unescape_string_literal(bit)
+            queryset = queryset.filter(reduce(operator.or_, (contains(field, bit) for field in fields)))
+        return queryset, False
+
+
+admin.site.unregister(Group)
+
+
+@admin.register(Group)
+class GroupAdmin(SiteSearchMixin, DjangoGroupAdmin):
+    pass
+
+
 @admin.register(User)
-class UserAdmin(DjangoUserAdmin):
+class UserAdmin(SiteSearchMixin, DjangoUserAdmin):
     form = HFileUserChangeForm
     add_form = HFileUserCreationForm
     list_display = ["username", "nickname", "kind", "is_staff", "is_active", "last_login", "last_login_address", "date_joined"]
@@ -188,7 +219,7 @@ class UserAdmin(DjangoUserAdmin):
                 "is_active": obj.is_active, "is_staff": obj.is_staff, "is_superuser": obj.is_superuser,
             })
             if problem:
-                raise PermissionDenied(problem)
+                raise ShownPermissionDenied(problem)
         super().save_model(request, obj, form, change)
 
     def has_change_permission(self, request, obj=None):
@@ -216,5 +247,5 @@ class UserAdmin(DjangoUserAdmin):
     def user_change_password(self, request, id, form_url=""):
         user = self.get_object(request, unquote(id))
         if user is not None and user.is_builtin:
-            raise PermissionDenied(_("Built-in users have no password and can't log in."))
+            raise ShownPermissionDenied(_("Built-in users have no password and can't log in."))
         return super().user_change_password(request, id, form_url)

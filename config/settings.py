@@ -98,8 +98,9 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "apps.core.staticfiles.StaticFilesMiddleware",  # WhiteNoise: /static/, also with DEBUG off
     "apps.core.middleware.CurrentRequestMiddleware",  # code below a view reads the caller's IP through it
-    # The page's language (LANGUAGES below): before every middleware that answers by itself (413, 403).
-    "django.middleware.locale.LocaleMiddleware",
+    # The page's language (LANGUAGES below; Django's middleware, reading the cookie as one of their codes):
+    # before every middleware that answers by itself (413, 403).
+    "apps.core.middleware.LocaleMiddleware",
     "apps.core.middleware.RequestSizeLimitMiddleware",  # 413 with an explanation over MAX_REQUEST_BYTES
     "apps.siteconf.middleware.AccessControlMiddleware",  # 403 for the IP and UA blocklists (访问控制)
     "django.contrib.sessions.middleware.SessionMiddleware",

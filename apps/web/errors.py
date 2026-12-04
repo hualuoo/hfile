@@ -11,13 +11,12 @@ and the others, settings.CSRF_FAILURE_VIEW).
 """
 
 import math
-import re
 
 from django.http import HttpResponse, JsonResponse
 from django.template.loader import render_to_string
 from django.utils.translation import gettext_lazy, ngettext
 
-from apps.core.exceptions import csrf_message
+from apps.core.exceptions import ShownHttp404, ShownPermissionDenied, csrf_message
 
 # What each page says when the caller gives no message, for the API's JSON as well.
 DEFAULT_MESSAGES = {
@@ -106,12 +105,9 @@ def csrf_failure(request, reason=""):
 
 
 def _own_message(exception):
-    """The message of a PermissionDenied or Http404 the site raised itself, in Chinese; Django's
-    own (English, or a dict with the address in it) are left out."""
-    args = getattr(exception, "args", ())
-    if len(args) == 1 and isinstance(args[0], str) and _CJK.search(args[0]):
-        return args[0]
+    """The message of an Http404 or PermissionDenied the site raised for whoever gets it (ShownHttp404,
+    ShownPermissionDenied); Django's own are left out (English, a dict with the address in it, or a file's
+    full path on the server)."""
+    if isinstance(exception, (ShownHttp404, ShownPermissionDenied)):
+        return str(exception)
     return ""
-
-
-_CJK = re.compile(r"[\u4e00-\u9fff]")

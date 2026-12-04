@@ -2,6 +2,7 @@
 the DEBUG-only /components/, error pages and icons."""
 
 import re
+from html import unescape
 from pathlib import Path
 
 from django.conf import settings
@@ -9,7 +10,7 @@ from django.contrib.auth import get_user_model
 from django.template import Context, Template, TemplateSyntaxError
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from apps.core.testing import admin_url
+from apps.core.testing import TempMediaMixin, admin_url
 from apps.storages import icons as storage_icons
 
 from .navigation import NAV, SECTIONS
@@ -135,7 +136,12 @@ class FrameTests(TestCase):
         self.assertRegex(r["Location"], r"^/static/web/favicon\.svg\?v=[0-9a-f]{12}$")
 
 
-class ErrorPageTests(TestCase):
+class ErrorPageTests(TempMediaMixin, TestCase):
+    def text(self, path, language):
+        """The status of `path` and what its error page says, in `language`."""
+        r = self.client.get(path, HTTP_ACCEPT_LANGUAGE=language)
+        return r.status_code, unescape(re.search(r'<p class="muted">(.*?)</p>', r.content.decode(), re.S)[1])
+
     def test_in_chinese_and_in_the_sites_style(self):
         r = self.client.get("/no-such-page/")
         self.assertEqual(r.status_code, 404)
@@ -143,6 +149,26 @@ class ErrorPageTests(TestCase):
         self.assertIn("找不到这个页面", page)
         self.assertIn("web/css/m3.css", page)
         self.assertNotIn("Not Found", page)
+
+    def test_the_sites_own_messages_in_either_language(self):
+        for path, chinese, english in (
+            ("/site/custom.css", "没有自定义的内容。", "There is no custom content."),
+            ("/site/custom.js?part=7", "没有这一段自定义 JS。", "There is no such part of the custom JS."),
+            (f"/media/x/{'0' * 32}.png", "没有这个文件。", "No such file."),
+        ):
+            for language, message in (("zh-CN", chinese), ("en", english)):
+                with self.subTest(path=path, language=language):
+                    self.assertEqual(self.text(path, language), (404, message))
+
+    def test_never_djangos_own(self):
+        # Django's for an upload that isn't there names the file with the uploads folder's full path; its Chinese
+        # translation was taken for the site's own message, for the Chinese in it.
+        path = f"/media/site/{'0' * 32}.png"
+        for language, message in (("zh-CN", "地址可能写错了，或者这个页面已经不在了。"),
+                                  ("en", "The address may be wrong, or the page no longer exists.")):
+            with self.subTest(language):
+                self.assertEqual(self.text(path, language), (404, message))
+                self.assertNotIn(str(settings.MEDIA_ROOT), self.client.get(path, HTTP_ACCEPT_LANGUAGE=language).content.decode())
 
 
 class TokensTests(SimpleTestCase):

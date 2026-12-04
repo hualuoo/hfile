@@ -74,6 +74,25 @@ class ListTests(SharesTestCase):
         client.force_login(admin)
         self.assertEqual(self.keys(client.get(MANAGE, {"keyword": "bobs"})), ["Bobs0001"])
 
+    def test_names_in_any_case_with_their_accents(self):
+        # The same on SQLite and MySQL: SQLite's LIKE took only A-Z in any case (ärger missed Ärger.txt), MySQL's
+        # utf8mb4_0900_ai_ci also left out accents and widths (cafe found café.txt).
+        for number, name in enumerate(("Ärger.txt", "café.txt", "ＡＢＣ.txt", "a_b.txt", "axb.txt"), 1):
+            self.share(((name, FILE),), key=f"Name{number:04d}")
+        for keyword, found in (("ärger", ["Name0001"]), ("ÄRGER", ["Name0001"]), ("arger", []), ("CAFÉ", ["Name0002"]),
+                               ("cafe", []), ("ａｂｃ", ["Name0003"]), ("abc", []), ("a_b", ["Name0004"]), ("%", [])):
+            with self.subTest(keyword):
+                self.assertEqual(self.keys(self.client.get(API, {"keyword": keyword})), found)
+        # The admin's list, by the owner's username or nickname, the same way.
+        emile = User.objects.create_user("Émile", password="pw-emile-2026", nickname="Élodie")
+        self.share((("top.txt", FILE),), owner=emile, key="Emil0001")
+        admin = User.objects.create_superuser("boss", password="pw-boss-2026")
+        client = APIClient()
+        client.force_login(admin)
+        for user, found in (("émile", ["Emil0001"]), ("ÉLODIE", ["Emil0001"]), ("emile", []), ("elodie", [])):
+            with self.subTest(user):
+                self.assertEqual(self.keys(client.get(MANAGE, {"user": user})), found)
+
     def test_who_may_list(self):
         self.assertEqual(self.visitor.get(API).status_code, 401)  # nor the guest (10.Z.5)
         self.assertEqual(self.client.get(MANAGE).status_code, 403)  # alice isn't an admin

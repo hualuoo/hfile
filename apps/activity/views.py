@@ -13,6 +13,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.generics import ListAPIView
 
+from apps.core.filters import contains
 from apps.core.permissions import IsAdmin
 from apps.core.query import QueryParamsMixin
 
@@ -29,13 +30,14 @@ def _start_of(day):
 
 
 def search(text):
-    """What ?search= finds: user names and nicknames, the storage source's name, the paths and the key, and the
-    start of the IP."""
+    """What ?search= finds: user names and nicknames, the storage source's name, the paths and the key (in any case,
+    the same on both databases: apps.core.filters.contains), and the start of the IP."""
     name = text.removeprefix("@") or text
     match = Q()
     for field in ("actor_name", "target_name", "actor__nickname", "target__nickname", "storage_name"):
-        match |= Q(**{f"{field}__icontains": name})
-    match |= Q(path__icontains=text) | Q(to_path__icontains=text) | Q(key__icontains=text)
+        match |= contains(field, name)
+    for field in ("path", "to_path", "key"):
+        match |= contains(field, text)
     if _IP_START.fullmatch(text):
         match |= Q(ip__startswith=text.lower())
     return match

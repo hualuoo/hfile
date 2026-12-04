@@ -19,12 +19,14 @@ its template's context and calls mark_public(); the file browser asks guest_land
 
 import re
 
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.http import HttpResponse, HttpResponseRedirect
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils.cache import patch_cache_control, patch_vary_headers
 from django.utils.http import url_has_allowed_host_and_scheme, urlencode
 from django.utils.translation import gettext as _
+
+from apps.core.exceptions import ShownHttp404
 
 from . import customjs
 from .models import GuestHome, SiteSettings
@@ -133,7 +135,7 @@ _PART = re.compile(r"[1-9][0-9]{0,5}")  # ASCII digits only: str.isdigit() also 
 
 def _answer(request, text, content_type, version):
     if not text.strip():
-        raise Http404(_("There is no custom content."))
+        raise ShownHttp404(_("There is no custom content."))
     response = HttpResponse(text, content_type=f"{content_type}; charset=utf-8")
     # The pages link it with ?v=<fingerprint of the text>: that address never shows another text.
     if request.GET.get("v") == version:
@@ -162,5 +164,5 @@ def custom_js(request):
         return _answer(request, customjs.file_text(site.custom_js, part_url), "text/javascript", version)
     parts = customjs.inline_parts(site.custom_js) if site.custom_js.strip() else []
     if not _PART.fullmatch(part) or int(part) > len(parts):
-        raise Http404(_("There is no such part of the custom JS."))
+        raise ShownHttp404(_("There is no such part of the custom JS."))
     return _answer(request, parts[int(part) - 1], "text/javascript", version)

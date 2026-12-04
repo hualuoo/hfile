@@ -2,10 +2,13 @@
 users, and what disabling or a new password does to sessions."""
 
 import re
+from html import unescape
 from pathlib import Path
+from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Group
 from django.db import connection
 from django.test import Client, TestCase
 from rest_framework.test import APIClient, APITestCase
@@ -113,6 +116,17 @@ class ListTests(ManageTestBase):
         self.assertIn("不能按「password」排序", r.json()["ordering"][0])
         self.assertEqual(self.client.get(URL + "?is_active=maybe").status_code, 400)
         self.assertEqual(self.client.get(URL + "?page_size=500").status_code, 400)
+
+    def test_the_search_in_any_case_with_its_accents(self):
+        # The same on SQLite and MySQL (apps.core.filters.contains): SQLite's LIKE took only A-Z in any case, MySQL's
+        # utf8mb4_0900_ai_ci also left out accents and widths.
+        User.objects.create_user("Émile", password=STRONG, nickname="Élodie")
+        User.objects.create_user("z1", password=STRONG, nickname="ＺＯＥ")
+        names = lambda query: [u["username"] for u in self.client.get(URL, {"search": query}).json()["results"]]  # noqa: E731
+        for text, found in (("émile", ["Émile"]), ("ÉMILE", ["Émile"]), ("emile", []), ("ÉLODIE", ["Émile"]), ("elodie", []),
+                            ("ｚｏｅ", ["z1"]), ("zoe", []), ("%", []), ("_", [])):
+            with self.subTest(text):
+                self.assertEqual(names(text), found)
 
 
 class CreateTests(ManageTestBase):
@@ -453,6 +467,16 @@ class DjangoAdminTests(TestCase):
         self.assertFalse(self.browser.post(admin_url(f"accounts/user/{self.boss.pk}/delete/"), {"post": "yes"}).status_code == 302)
         self.assertTrue(User.objects.filter(pk=self.boss.pk).exists())
 
+    def test_a_refusal_when_saving_says_why(self):
+        # Checked again when the user is saved, on the rows locked then: what changed in between refuses it (403).
+        alice = User.objects.create_user("alice", password="pw-alice-2026")
+        self.browser.cookies[settings.LANGUAGE_COOKIE_NAME] = "en"
+        with mock.patch("apps.accounts.admin.admin_change_problem", side_effect=["", "Changed in the meantime."]):
+            r = self.change(alice, is_active=False)
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("Changed in the meantime.", r.content.decode())
+        self.assertTrue(User.objects.get(pk=alice.pk).is_active)
+
     def test_disabling_there_ends_sessions_too(self):
         alice = User.objects.create_user("alice", password="pw-alice-2026")
         alices = logged_in(alice)
@@ -460,12 +484,51 @@ class DjangoAdminTests(TestCase):
         self.assertEqual(r.status_code, 302)
         self.assertFalse(alices.get("/api/v1/session/").json()["authenticated"])
 
+    def test_adding_a_user(self):
+        url = admin_url("accounts/user/add/")
+        self.assertEqual(self.browser.get(url).status_code, 200)
+        r = self.browser.post(url, {"username": "ｚｅｄ", "usable_password": "true", "password1": STRONG, "password2": STRONG})
+        self.assertEqual(r.status_code, 302)
+        zed = User.objects.get(username="zed")  # full-width letters as ASCII ones, as everywhere
+        self.assertEqual((zed.kind, zed.is_staff, zed.is_superuser), (Kind.NORMAL, False, False))
+        self.assertTrue(zed.check_password(STRONG))
+        # Without a password, as on /manage/: an unusable one, until somebody sets one.
+        self.assertEqual(self.browser.post(url, {"username": "amy", "usable_password": "false"}).status_code, 302)
+        self.assertFalse(User.objects.get(username="amy").has_usable_password())
+        for name in ("ZED", "Guest", "a b"):  # taken whatever its case, a built-in user's name, a space
+            with self.subTest(name):
+                r = self.browser.post(url, {"username": name, "usable_password": "false"})
+                self.assertEqual(r.status_code, 200)  # the form again, with the error
+                self.assertIn("username", r.context["adminform"].form.errors)
+        self.assertEqual(sorted(User.objects.normal().values_list("username", flat=True)), ["amy", "boss", "zed"])
+
     def test_builtins_get_no_password(self):
         guest = User.objects.guest()
         r = self.browser.get(admin_url(f"accounts/user/{guest.pk}/password/"))
         self.assertEqual(r.status_code, 403)
+        self.assertIn("内置用户没有密码，也不能登录。", r.content.decode())
+        r = self.browser.get(admin_url(f"accounts/user/{guest.pk}/password/"), HTTP_ACCEPT_LANGUAGE="en")
+        self.assertIn("Built-in users have no password and can't log in.", unescape(r.content.decode()))
         page = self.browser.get(admin_url(f"accounts/user/{guest.pk}/change/")).content.decode()
         self.assertNotIn('name="username"', page)  # read-only
+
+    def found(self, page, term):
+        """The rows the Django admin's list `page` shows for the search `term`."""
+        r = self.browser.get(admin_url(page), {"q": term})
+        self.assertEqual(r.status_code, 200)
+        return [str(row) for row in r.context["cl"].result_list]
+
+    def test_searching_in_any_case_with_the_accents(self):
+        # Django's search (each word in one of search_fields) by the site's rule for text filters, users and groups.
+        User.objects.create_user("Émile", password=STRONG, nickname="Élodie", email="x@example.com")
+        for term, names in (("émile", ["Émile"]), ("ÉMILE", ["Émile"]), ("emile", []), ("élodie", ["Émile"]), ("elodie", []),
+                            ("ÉMILE ÉLODIE", ["Émile"]), ('"émile élodie"', []), ("X@EXAMPLE", ["Émile"])):
+            with self.subTest(term):
+                self.assertEqual(self.found("accounts/user/", term), names)
+        Group.objects.create(name="Équipe")
+        for term, names in (("équipe", ["Équipe"]), ("ÉQUIPE", ["Équipe"]), ("equipe", [])):
+            with self.subTest(group=term):
+                self.assertEqual(self.found("auth/group/", term), names)
 
     def test_staff_who_arent_superusers(self):
         staff = User.objects.create_user("staff", password=STRONG, is_staff=True)

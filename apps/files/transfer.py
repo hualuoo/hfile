@@ -31,6 +31,7 @@ an http:// link of theirs on an https site is sent through the site then (apps/f
 from __future__ import annotations
 
 import logging
+import re
 import time
 import urllib.parse
 
@@ -206,6 +207,9 @@ def listing_url(request, storage, storage_path: str, *, ignore_hidden: bool = Fa
 # --- the pages' Content-Security-Policy -------------------------------------------------------------
 
 _sources: dict[tuple, tuple[str, ...]] = {}
+# What a CSP host-source can name: a scheme, an ASCII host name, a port, and nothing that would end the source, the
+# directive or the policy (a download domain saved before its host was checked: "https://dl.example;sandbox").
+_CSP_ORIGIN = re.compile(r"https?://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?")
 
 
 def _origin_of(url: str) -> str | None:
@@ -223,7 +227,8 @@ def _origin_of(url: str) -> str | None:
             return None
     if ":" in host:  # an IPv6 literal can't be a CSP host-source
         return f"{parts.scheme}:"
-    return f"{parts.scheme}://{host}{f':{parts.port}' if parts.port else ''}".lower()
+    origin = f"{parts.scheme}://{host}{f':{parts.port}' if parts.port else ''}".lower()
+    return origin if _CSP_ORIGIN.fullmatch(origin) else None
 
 
 def media_sources(storage) -> tuple[str, ...]:

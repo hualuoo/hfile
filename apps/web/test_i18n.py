@@ -13,6 +13,7 @@ from unittest import mock
 from django.conf import settings
 from django.test import SimpleTestCase, TestCase
 from django.utils import translation
+from django.utils.translation import trans_real
 
 from config import i18n
 
@@ -36,6 +37,20 @@ class LanguageTests(TestCase):
         self.assertIn('<html lang="zh-hans">', self.page(HTTP_ACCEPT_LANGUAGE="en"))
         self.client.cookies[settings.LANGUAGE_COOKIE_NAME] = "xx"  # not one of the site's: the browser's
         self.assertIn('<html lang="en">', self.page(HTTP_ACCEPT_LANGUAGE="en"))
+
+    def test_the_cookie_in_any_case(self):
+        # Django activated the cookie's value as it was spelled, and keeps a translation for each spelling in the
+        # process for good (some 180 KB each): only the site's codes count, in any case.
+        known = set(trans_real._translations)
+        for value, headers, language in (("ZH-HANS", {"HTTP_ACCEPT_LANGUAGE": "en"}, "zh-hans"), ("zH-hAnS", {}, "zh-hans"),
+                                         ("EN", {}, "en"), ("eN", {}, "en"),
+                                         ("en-US", {}, "zh-hans"), ("EN-us", {"HTTP_ACCEPT_LANGUAGE": "en"}, "en")):
+            with self.subTest(value):
+                self.client.cookies[settings.LANGUAGE_COOKIE_NAME] = value
+                response = self.client.get("/", **headers)
+                self.assertIn(f'<html lang="{language}">', response.content.decode())
+                self.assertEqual(response["Content-Language"], language)
+        self.assertLessEqual(set(trans_real._translations) - known, set(dict(settings.LANGUAGES)))
 
     def test_the_menu_and_the_scripts_catalog(self):
         page = self.page(HTTP_ACCEPT_LANGUAGE="en")

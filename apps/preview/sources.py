@@ -1,5 +1,5 @@
-"""What the preview app takes from the files app (RUN/files/readme_notes.md): the signed /pd/ links the
-viewers hand to the preview endpoints (W2) and the kinds of files (W3).
+"""What the preview app takes from the files app: the signed /pd/ links the viewers hand to the preview
+endpoints (W2, apps/files/signing.py) and the kinds of files (W3, apps/files/kinds.py).
 
 The viewers get a file's signed same-origin link from ctx.inlineUrl(item) (the files API's inline_url,
 W1 same_origin=True, inline=True) and send it as the proof that the visitor may read the file.

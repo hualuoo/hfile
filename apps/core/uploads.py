@@ -17,9 +17,10 @@ import re
 import threading
 
 from django.conf import settings
-from django.http import Http404
 from django.utils.translation import gettext as _
 from django.views.static import serve as static_serve
+
+from .exceptions import ShownHttp404
 
 _lock = threading.Lock()
 _patterns = []
@@ -41,7 +42,7 @@ def serve(request, path):
     """An uploaded file, from MEDIA_ROOT as it is now (tests change it)."""
     root = os.path.realpath(settings.MEDIA_ROOT)
     if not allowed(path) or not os.path.realpath(os.path.join(root, path)).startswith(root + os.sep):
-        raise Http404(_("No such file."))
+        raise ShownHttp404(_("No such file."))
     response = static_serve(request, path, document_root=settings.MEDIA_ROOT)
     response["Cache-Control"] = "private, max-age=31536000, immutable"
     return response

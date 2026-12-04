@@ -15262,6 +15262,12 @@ msgid "The address can't contain spaces."
 msgstr "地址里不能有空格。"
 
 #: apps/storages/serializers.py
+msgid ""
+"The domain in the address is wrong: it should be a domain name or an IP "
+"address, like https://dl.example.com."
+msgstr "地址里的域名不对：只能是域名或 IP 地址，比如 https://dl.example.com。"
+
+#: apps/storages/serializers.py
 #, python-brace-format
 msgid "At least {min_value} connection."
 msgid_plural "At least {min_value} connections."

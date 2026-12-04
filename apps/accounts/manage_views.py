@@ -17,7 +17,7 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from apps.core.filters import StableOrderingFilter
+from apps.core.filters import StableOrderingFilter, contains
 from apps.core.permissions import IsAdmin
 from apps.core.query import QueryParamsMixin
 
@@ -43,7 +43,7 @@ class ManageUserViewSet(QueryParamsMixin, mixins.ListModelMixin, mixins.Retrieve
         if self.action != "list":
             return users
         if text := self.query["search"]:
-            match = Q(username__icontains=text) | Q(nickname__icontains=text)
+            match = contains("username", text) | contains("nickname", text)  # in any case, the same on both databases
             number = text.removeprefix("#")
             if number.isascii() and number.isdigit() and len(number) <= 18:
                 match |= Q(pk=int(number))

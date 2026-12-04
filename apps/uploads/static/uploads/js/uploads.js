@@ -1,4 +1,4 @@
-/* The upload panel (contract U, uploads/readme_notes in the run folder): App.uploads.
+/* The upload panel (contract U): App.uploads.
  *
  *   App.uploads.pick(ctx, {folder})       opens the file chooser (or the folder chooser) and uploads
  *                                         what is chosen

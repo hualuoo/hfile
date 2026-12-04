@@ -286,6 +286,20 @@ class PageTests(FilesTestCase):
                 self.storage.save()
                 self.assertEqual(csp(self.browser.get("/disk/"))["img-src"], " ".join(["'self'", "data:", "blob:", *sources]))
 
+    def test_a_download_domain_the_csp_cant_name(self):
+        """Saved before its host was checked: only an origin a CSP source can be goes into the page's policy. ";"
+        in the host added a directive to it (sandbox: no script ran), "," a second policy."""
+        self.browser.force_login(self.alice)
+        for domain in ("https://dl.example;sandbox", "https://dl.example,script-src", "https://dl_x.example/files"):
+            with self.subTest(domain):
+                self.storage.download_domain = domain
+                self.storage.save()
+                response = self.browser.get("/disk/")
+                self.assertNotIn("sandbox", response["Content-Security-Policy"])
+                self.assertNotIn(",", response["Content-Security-Policy"])
+                self.assertEqual(csp(response)["img-src"], "'self' data: blob:")
+                self.assertEqual(csp(response)["script-src"], "'self'")
+
     def test_a_gallery_picture_that_doesnt_load_gets_the_placeholder(self):
         # files.js draws the gallery, the share page's too: a picture that fails to load is swapped for the
         # placeholder of a file without a link, not left as the browser's broken image.

@@ -30,7 +30,6 @@ import io
 
 from django.db import transaction
 from django.db.models import F, Max
-from django.db.models.functions import Lower
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -41,7 +40,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.activity import log as activity
-from apps.core.filters import StableOrderingFilter
+from apps.core.filters import StableOrderingFilter, contains
 from apps.core.permissions import IsAdmin
 from apps.core.query import QueryParamsMixin
 from apps.core.times import iso
@@ -73,21 +72,14 @@ def _days(queryset, field, query):
     return queryset
 
 
-def _key_contains(queryset, field, text):
-    """Keys compare exactly in the database (a binary collation on MySQL): a part typed in any case is
-    looked for in their lower-case form, the same on both databases."""
-    if not text:
-        return queryset
-    return queryset.annotate(_key_lower=Lower(field)).filter(_key_lower__contains=text.lower())
-
-
 def short_links(query):
     links = ShortLink.objects.select_related("storage", "created_by")
     if query["storage"]:
         links = links.filter(storage_id=query["storage"])
     if query["path"]:
-        links = links.filter(path__icontains=query["path"])
-    links = _key_contains(links, "key", query["key"])
+        links = links.filter(contains("path", query["path"]))
+    if query["key"]:
+        links = links.filter(contains("key", query["key"]))
     return _days(links, "created_at", query)
 
 
@@ -97,17 +89,18 @@ def download_logs(query):
         logs = logs.filter(storage_id=query["storage"])
     if query["kind"]:
         logs = logs.filter(kind=query["kind"])
-    logs = _key_contains(logs, "short_key", query["key"])
+    if query["key"]:
+        logs = logs.filter(contains("short_key", query["key"]))
     if query["path"]:
-        logs = logs.filter(path__icontains=query["path"])
+        logs = logs.filter(contains("path", query["path"]))
     if query["user"]:
-        logs = logs.filter(username__icontains=query["user"])
+        logs = logs.filter(contains("username", query["user"]))
     if query["ip"]:
         logs = logs.filter(ip__startswith=query["ip"])
     if query["user_agent"]:
-        logs = logs.filter(user_agent__icontains=query["user_agent"])
+        logs = logs.filter(contains("user_agent", query["user_agent"]))
     if query["referer"]:
-        logs = logs.filter(referer__icontains=query["referer"])
+        logs = logs.filter(contains("referer", query["referer"]))
     return _days(logs, "created_at", query)
 
 

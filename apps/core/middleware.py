@@ -2,11 +2,15 @@ import codecs
 import json
 
 from django.conf import settings
-from django.http import JsonResponse
+from django.core.handlers.wsgi import get_str_from_wsgi
+from django.http import HttpRequest, JsonResponse
+from django.http.cookie import parse_cookie
+from django.middleware import locale
 from django.template.response import TemplateResponse
+from django.utils import translation
 from django.utils.cache import add_never_cache_headers
 from django.utils.http import MAX_HEADER_LENGTH, parse_header_parameters
-from django.utils.translation import gettext as _
+from django.utils.translation import gettext as _, gettext_lazy
 
 from . import net
 
@@ -30,7 +34,8 @@ def utf8_only(app):
       traceback in the log.
 
     A charset Python doesn't know is left alone: Django ignores it too, and reads UTF-8. Python
-    doesn't keep such names (config/codec_cache.py).
+    doesn't keep such names (config/codec_cache.py). The refusals are in the language the request asks
+    for, as LocaleMiddleware would choose it.
     """
 
     def guarded(environ, start_response):
@@ -38,19 +43,19 @@ def utf8_only(app):
         if not content_type:
             return app(environ, start_response)
         if len(content_type) > MAX_HEADER_LENGTH:
-            return _refuse(environ, start_response, "400 Bad Request", _("The Content-Type header is too long."))
+            return _refuse(environ, start_response, "400 Bad Request", gettext_lazy("The Content-Type header is too long."))
         try:
             main, params = parse_header_parameters(content_type)
             charset = params.get("charset")
             utf8 = charset is None or _is_utf8(charset)
         except ValueError:  # as Django's own reading of it would raise
-            return _refuse(environ, start_response, "400 Bad Request", _("The Content-Type header is malformed."))
+            return _refuse(environ, start_response, "400 Bad Request", gettext_lazy("The Content-Type header is malformed."))
         if utf8:
             return app(environ, start_response)
         if _has_body(environ):
             return _refuse(
                 environ, start_response, "415 Unsupported Media Type",
-                _("The request body must be UTF-8: the charset in Content-Type can only be utf-8."),
+                gettext_lazy("The request body must be UTF-8: the charset in Content-Type can only be utf-8."),
             )
         return app({**environ, "CONTENT_TYPE": main}, start_response)
 
@@ -74,6 +79,8 @@ def _has_body(environ):
 
 
 def _refuse(environ, start_response, status, message):
+    with translation.override(_language(environ)):
+        message = str(message)
     if environ.get("PATH_INFO", "").startswith("/api/"):
         body, kind = json.dumps({"detail": message}, ensure_ascii=False).encode(), "application/json"
     else:
@@ -82,6 +89,37 @@ def _refuse(environ, start_response, status, message):
         ("Content-Type", kind), ("Content-Length", str(len(body))), ("X-Content-Type-Options", "nosniff"),
     ])
     return [body]
+
+
+def _language(environ):
+    """The language LocaleMiddleware (below) would give the request. utf8_only answers before it runs, when
+    the thread's language is still the one of the last request it served: Django doesn't put it back when a
+    request ends."""
+    request = HttpRequest()
+    request.META = environ
+    request.COOKIES = parse_cookie(get_str_from_wsgi(environ, "HTTP_COOKIE", ""))
+    _clean_language_cookie(request.COOKIES)
+    return translation.get_language_from_request(request)
+
+
+def _clean_language_cookie(cookies):
+    """Leaves the language cookie (settings.LANGUAGE_COOKIE_NAME) in `cookies` only as one of the site's codes
+    (settings.LANGUAGES), in lower case; any other value is as no cookie. Django would activate the cookie as
+    it is spelled, and keeps the translation it makes for each spelling (ZH-HANS, zH-hAnS, EN...) in the
+    process for good, some 180 KB each."""
+    name = settings.LANGUAGE_COOKIE_NAME
+    code = cookies.pop(name, "").lower()
+    if code in dict(settings.LANGUAGES):
+        cookies[name] = code
+
+
+class LocaleMiddleware(locale.LocaleMiddleware):
+    """Django's, choosing the page's language from the language cookie as _clean_language_cookie() leaves it,
+    else Accept-Language, else settings.LANGUAGE_CODE."""
+
+    def process_request(self, request):
+        _clean_language_cookie(request.COOKIES)
+        super().process_request(request)
 
 
 def head_without_body(app):

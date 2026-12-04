@@ -13,7 +13,7 @@ import math
 import re
 
 from django.conf import settings
-from django.core.exceptions import ObjectDoesNotExist, RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent
+from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent
 from django.http import Http404
 from django.utils import translation
 from django.utils.translation import gettext as _, gettext_lazy, ngettext, pgettext
@@ -44,6 +44,17 @@ class Unavailable(APIException):
     default_code = "unavailable"
 
 
+class ShownHttp404(Http404):
+    """An Http404 whose message is the site's own, written for whoever gets the error: the error page
+    (apps/web/errors.py) and the API's answer show it. Django's own Http404s aren't shown, in any language:
+    their messages are English, or name what was asked for (django.views.static.serve's, the full path of a
+    file on the server)."""
+
+
+class ShownPermissionDenied(PermissionDenied):
+    """The same for Django's PermissionDenied, which the Django admin's pages raise (the API's is DRF's)."""
+
+
 # DRF's messages, when a view raised them without one of its own.
 PLAIN = {
     exceptions.NotAuthenticated: gettext_lazy("Please log in first."),
@@ -65,7 +76,6 @@ CSRF_REASONS = [
     (re.compile(r"Referer checking failed - no Referer\.?"), gettext_lazy("over https the browser didn't say which page the request came from (Referer)")),
     (re.compile(r"Referer checking failed - .*"), gettext_lazy("the page the request came from isn't on this site")),
 ]
-_CJK = re.compile(r"[\u3400-\u9fff]")
 
 
 # How a 415 names what an address takes: its parsers' media types.
@@ -144,9 +154,8 @@ def api_exception_handler(exc, context):
         logger.warning("Answered 404 for %s: %s", getattr(request, "path", "?"), exc)
         exc = NotFound(_("What you're looking for no longer exists; it may have just been deleted."))
     elif isinstance(exc, Http404):
-        # get_object_or_404's message is English ("No User matches the given query.").
-        message = str(exc)
-        exc = NotFound(message if _CJK.search(message) else PLAIN[exceptions.NotFound])
+        # Only the site's own message: get_object_or_404's is English ("No User matches the given query.").
+        exc = NotFound(str(exc) if isinstance(exc, ShownHttp404) else PLAIN[exceptions.NotFound])
     elif isinstance(exc, exceptions.PermissionDenied) and str(exc.detail).startswith("CSRF Failed: "):
         csrf_failed = True
         exc = exceptions.PermissionDenied(csrf_message(str(exc.detail).removeprefix("CSRF Failed: ")))

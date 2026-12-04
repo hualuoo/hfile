@@ -24,11 +24,11 @@
 | POST | `/api/v1/users/me/totp/` | `{"code", "password"}`：手机上的 6 位数字对了才开启，密钥加密保存，以后不再发回 |
 | POST | `/api/v1/users/me/totp/disable/` | `{"password"}`：关掉。这三个每人每小时最多 20 次 |
 | POST | `/api/v1/captcha/` | 不用登录：`{"scene": "login"}` 取一张验证码图片 `{"required": true, "key", "image", "width", "height", "length", "expires_in"}`，不要验证码时 `{"required": false}`。每个 IP 每分钟最多 30 张，Django 后台的登录页每显示一次也算一张 |
-| GET | `/api/v1/manage/users/` | 管理员：用户列表，`?search=`（用户名、昵称或 ID）、`?is_active=true/false`、`?kind=normal/guest/template`、`?ordering=`（`id`、`username`、`date_joined`、`last_login`，前面加 `-` 倒序）。每个用户带 `can` 和 `why`：这个管理员能对他做什么、不能的原因；`last_login_location` 是最近登录 IP 的归属地（按页面的语言，比如 `"中国 浙江 杭州"`，英文是 `"Hangzhou, Zhejiang, China"`；没启用 IP 归属地或者不知道时是 `""`） |
+| GET | `/api/v1/manage/users/` | 管理员：用户列表，`?search=`（用户名或昵称包含它，字母不分大小写，重音和全角半角要一样；或者 ID）、`?is_active=true/false`、`?kind=normal/guest/template`、`?ordering=`（`id`、`username`、`date_joined`、`last_login`，前面加 `-` 倒序）。每个用户带 `can` 和 `why`：这个管理员能对他做什么、不能的原因；`last_login_location` 是最近登录 IP 的归属地（按页面的语言，比如 `"中国 浙江 杭州"`，英文是 `"Hangzhou, Zhejiang, China"`；没启用 IP 归属地或者不知道时是 `""`） |
 | POST | `/api/v1/manage/users/` | 管理员：新建用户 `{"username", "nickname", "password", "is_active", "default_permissions"}`，回答 201。密码空着就是不能用密码登录；`default_permissions` 里缺前置的权限回答 400（比如「「获取直链」要先有「下载」的权限。」，前置见 `grant-options`） |
 | GET / PATCH / DELETE | `/api/v1/manage/users/{id}/` | 管理员：一个用户；改（字段同上，都可以不写，`"password": ""` 表示不改）；删除（204） |
 | POST | `/api/v1/manage/users/{id}/copy/` | 管理员：复制成新用户 `{"username", "nickname", "password"}`，回答 201 |
-| GET | `/api/v1/manage/activity/` | 管理员：操作日志，新的在前。`?search=`（用户名、昵称、存储源名称、路径、Key，或者 IP 的开头）、`?kind=`（一种操作，比如 `login_failed`、`delete`、`update_storage`）或 `?category=`（`account`、`files`、`links`、`users`、`storages`、`site`）、`?storage=`（存储源 ID）、`?user=`（用户 ID：这个用户做的和关于这个用户的）、`?ip=`（一个地址）、`?since=`、`?until=`（YYYY-MM-DD，都含当天）。每条有 `kind` 和 `kind_label`、`category`、`actor`（谁做的：`{"id", "username", "nickname", "kind"}`，账号删掉以后 `id` 是 `null`；没登录的登录失败和服务器上的命令是 `null`；没登录的访客是内置的匿名用户）、`target`（关于哪个用户：管理员改的人、登录失败时的账号或者输入的用户名；输入的用户名里账号名不能有的控制字符和看不见的字符，比如文字方向控制符、零宽字符、换行，写成 `\u202e` 这样，记下的是原样）、`storage`（`{"id", "name", "key"}`）、`path` 和 `to_path`（文件或文件夹在存储源里的完整路径，以及改名、移动、复制以后的）、`key`（分享或短链的 Key）、`detail`（存下的代码和数值）和 `detail_text`（按页面语言写出来的详情；替用户绑定、解除单点登录的条目里服务商那边的用户 ID `external_id`，和 `users/<id>/identities/` 一样，其他管理员的只给超级管理员看，用户删了以后也只给超级管理员看，别人看到的这两项里都没有它）、`page`（相关的管理页 `{"section", "label"}`）、`ip`、`ip_location`（规则同用户列表的 `last_login_location`）、`user_agent`。只有 GET：没有修改和删除的接口 |
+| GET | `/api/v1/manage/activity/` | 管理员：操作日志，新的在前。`?search=`（用户名、昵称、存储源名称、路径、Key 包含它，字母不分大小写，重音和全角半角要一样；或者 IP 的开头）、`?kind=`（一种操作，比如 `login_failed`、`delete`、`update_storage`）或 `?category=`（`account`、`files`、`links`、`users`、`storages`、`site`）、`?storage=`（存储源 ID）、`?user=`（用户 ID：这个用户做的和关于这个用户的）、`?ip=`（一个地址）、`?since=`、`?until=`（YYYY-MM-DD，都含当天）。每条有 `kind` 和 `kind_label`、`category`、`actor`（谁做的：`{"id", "username", "nickname", "kind"}`，账号删掉以后 `id` 是 `null`；没登录的登录失败和服务器上的命令是 `null`；没登录的访客是内置的匿名用户）、`target`（关于哪个用户：管理员改的人、登录失败时的账号或者输入的用户名；输入的用户名里账号名不能有的控制字符和看不见的字符，比如文字方向控制符、零宽字符、换行，写成 `\u202e` 这样，记下的是原样）、`storage`（`{"id", "name", "key"}`）、`path` 和 `to_path`（文件或文件夹在存储源里的完整路径，以及改名、移动、复制以后的）、`key`（分享或短链的 Key）、`detail`（存下的代码和数值）和 `detail_text`（按页面语言写出来的详情；替用户绑定、解除单点登录的条目里服务商那边的用户 ID `external_id`，和 `users/<id>/identities/` 一样，其他管理员的只给超级管理员看，用户删了以后也只给超级管理员看，别人看到的这两项里都没有它）、`page`（相关的管理页 `{"section", "label"}`）、`ip`、`ip_location`（规则同用户列表的 `last_login_location`）、`user_agent`。只有 GET：没有修改和删除的接口 |
 | GET | `/api/v1/sso/providers/` | 不用登录：登录框下面的单点登录按钮，启用的服务商按顺序 `[{"code", "name", "icon"}]` |
 | GET | `/api/v1/sso/links/` | 自己的「账号绑定」：`{"has_password", "providers": [{"code", "name", "icon", "enabled", "linked", "external_id", "created_at", "last_login_at"}]}`（启用的服务商，和自己绑定过的） |
 | POST | `/api/v1/sso/links/{code}/` | 绑定 `{"password", "next"}`：有密码的账号要输登录密码（和改密码共用每小时 10 次）；回答 `{"url"}`，页面打开这个服务商的地址，服务商那边同意以后回到 `next` 并带上 `?sso_linked=简称`。已经绑定了这个服务商时回答 409 |
@@ -133,13 +133,13 @@
 |---|---|---|
 | POST | `/api/v1/links/<存储源别名>/path/` | 不用登录（没登录时按匿名用户算）：直链 `{"paths": [文件的路径，相对于自己的根目录], "password", "qr"}`，回答 `{"links": [{"path", "name", "url"}], "qr"}`。每个文件都先按打开时的规则检查（获取直链、下载、根目录、过滤规则、目录密码），有一个不行就整个拒绝，回答和文件接口一样的 `code`；设置里关了直链时 403 `path_links_off`（关了短链时短链接口是 `short_links_off`），路径是根目录时 400 `not_a_file`；一次最多 1000 个；不检查文件在不在。`url` 是完整网址（`[site] url`，没写时用请求的地址）。`qr: true` 并且只有一个文件时带二维码 `{"svg", "png"}`（data: 地址），链接太长时是 null。这两个接口每人每分钟一共最多 60 次（没登录的按 IP） |
 | POST | `/api/v1/links/<存储源别名>/short/` | 不用登录：短链 `{"paths": [...], "expires": 秒数, "password", "qr"}`，`expires` 必须是设置里一个有效期的秒数（永久是 -1），不是的回答 400 `invalid_expiry`；回答 201 `{"links": [{"path", "name", "key", "url", "expires_at"}], "qr"}`。每个文件都检查「生成短链」「下载」权限、根目录、过滤规则和目录密码，全部通过才一起建，否则一个也不建。每人每分钟最多生成 1000 个（没登录的访客一起算），超过回答 429 `too_many_links` |
-| GET | `/api/v1/manage/short-links/` | 管理员：短链，`?storage=`（存储源 ID）、`?path=`、`?key=`（包含，不分大小写）、`?since=`、`?until=`（创建日期，含当天）、`?ordering=`（`created_at`、`expires_at`、`key`、`id`，前面加 `-` 倒序；按过期时间排时永久的在最后）、`?page=`；每条 `{"id", "key", "url", "storage", "path", "created_by", "created_at", "expires_at", "expired"}` |
+| GET | `/api/v1/manage/short-links/` | 管理员：短链，`?storage=`（存储源 ID）、`?path=`、`?key=`（包含，字母不分大小写，重音和全角半角要一样）、`?since=`、`?until=`（创建日期，含当天）、`?ordering=`（`created_at`、`expires_at`、`key`、`id`，前面加 `-` 倒序；按过期时间排时永久的在最后）、`?page=`；每条 `{"id", "key", "url", "storage", "path", "created_by", "created_at", "expires_at", "expired"}` |
 | DELETE | `/api/v1/manage/short-links/<id>/` | 管理员：删除一个（它的下载日志留着），回答 `{"deleted": 1}` |
 | POST | `/api/v1/manage/short-links/delete/` | 管理员：`{"ids": [...]}` 删除选中的（一次最多 1000 个），回答 `{"deleted": 个数}` |
 | POST | `/api/v1/manage/short-links/delete-expired/` | 管理员：删除现在已经过期的短链和它们的下载日志（同一个事务），回答 `{"deleted": 短链数, "logs": 日志条数}` |
 | GET | `/api/v1/manage/short-links/export/` | 管理员：和列表一样的筛选，回答全部匹配的短链（不分页），CSV，UTF-8 带 BOM，`=`、`+`、`-`、`@` 开头的格子前面加 `'`，防止表格软件当成公式 |
 | GET | `/api/v1/manage/link-limits/` | 管理员：下载频率限制的「统计信息」：`{"seconds", "downloads", "count", "windows": [{"address", "count", "started_at", "expires_at"}]}`，次数最多的在前，最多 500 个 |
-| GET | `/api/v1/manage/download-logs/` | 管理员：下载日志，新的在前，`?storage=`、`?kind=path/short/page`、`?key=`、`?path=`、`?user=`、`?user_agent=`、`?referer=`（包含，不分大小写）、`?ip=`（开头）、`?since=`、`?until=`；回答里的 `newest` 是符合条件的最新一条的 ID；每条带 `username`（下载时登录着的账号，没有是 `""`）和 `url`（短链，或者用现在的前缀算出的直链；页面下载是 `null`），`ip_location` 是 IP 的归属地，规则同用户列表的 `last_login_location` |
+| GET | `/api/v1/manage/download-logs/` | 管理员：下载日志，新的在前，`?storage=`、`?kind=path/short/page`、`?key=`、`?path=`、`?user=`、`?user_agent=`、`?referer=`（包含，字母不分大小写，重音和全角半角要一样：`cafe` 找不到 `café`；两种数据库上一样）、`?ip=`（开头）、`?since=`、`?until=`；回答里的 `newest` 是符合条件的最新一条的 ID；每条带 `username`（下载时登录着的账号，没有是 `""`）和 `url`（短链，或者用现在的前缀算出的直链；页面下载是 `null`），`ip_location` 是 IP 的归属地，规则同用户列表的 `last_login_location` |
 | DELETE | `/api/v1/manage/download-logs/` | 管理员：删除同样的条件查到的全部，带上列表给的 `?newest=` 时只删到那一条为止（列表显示以后才记下的不删），回答 `{"deleted": 条数}`。不认识的参数和请求体都回答 400，什么也不删 |
 | POST | `/api/v1/manage/download-logs/delete/` | 管理员：`{"ids": [...]}` 删除选中的（一次最多 1000 条），回答 `{"deleted": 条数}` |
 
@@ -147,7 +147,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/v1/shares/` | 我的分享：`?keyword=`（Key 或名称，不分大小写）`&storage=`（存储源 id）`&status=all\|active\|expired&since=&until=`（创建的日期）`&page=`，新的在前。每一条 `{"key", "url"（完整的分享链接）, "label", "entries": [{"name", "type"}], "entry_count", "storage", "folder"（存储源里的路径）, "has_password", "password", "password_unreadable", "created_at", "expires_at", "expired", "access_count", "download_count", "can_delete"}`：密码只给分享者自己和管理员 |
+| GET | `/api/v1/shares/` | 我的分享：`?keyword=`（Key 或名称，包含，字母不分大小写，重音和全角半角要一样）`&storage=`（存储源 id）`&status=all\|active\|expired&since=&until=`（创建的日期）`&page=`，新的在前。每一条 `{"key", "url"（完整的分享链接）, "label", "entries": [{"name", "type"}], "entry_count", "storage", "folder"（存储源里的路径）, "has_password", "password", "password_unreadable", "created_at", "expires_at", "expired", "access_count", "download_count", "can_delete"}`：密码只给分享者自己和管理员 |
 | POST | `/api/v1/shares/` | 创建 `{"storage", "path"（当前文件夹，和文件接口一样从自己的根目录算）, "entries": [{"name", "type"}], "key", "password", "expiry": "forever"\|"7d"\|"30d"\|"custom", "expires_at"（自定义时；不写 expiry 时有它就是自定义，expiry 是别的时回答 400）}`，回答 201 和上面一样的一条。要「创建分享链接」（每一项和文件夹都按访问策略检查，包括过滤规则和目录密码），自己定 Key 还要「自定义分享链接 key」；一次最多 1000 项，Key 被占用 409 `key_taken`，被过滤规则隐藏的项 400 `hidden` |
 | POST | `/api/v1/shares/clear-expired/` | 删除自己过期的分享 `{"deleted"}` |
 | DELETE | `/api/v1/shares/<key>/` | 删除一个分享（分享者本人或超级管理员），回答 204 |
@@ -165,7 +165,7 @@
 
 另外的 `code`：`share_unavailable`（403，分享者现在不能分享了）、`share_password_empty`（400）、`share_password_unreadable`（409，`secret_key` 换过，要重新创建分享）；删除别人的分享是 403 `not_owner`。
 
-管理员：`GET /api/v1/manage/shares/`（所有人的分享，同样的筛选加 `&user=` 用户名或昵称，每一条多 `owner`），`DELETE /api/v1/manage/shares/<key>/`（分享者本人或超级管理员），`POST /api/v1/manage/shares/clear-expired/`（所有人过期的分享）。
+管理员：`GET /api/v1/manage/shares/`（所有人的分享，同样的筛选加 `&user=` 用户名或昵称（包含，规则同 `keyword`），每一条多 `owner`），`DELETE /api/v1/manage/shares/<key>/`（分享者本人或超级管理员），`POST /api/v1/manage/shares/clear-expired/`（所有人过期的分享）。
 
 分享的页面：`/share/<key>`（`?path=` 是分享里的文件夹）；`/share/<key>/download?path=` 下载一个文件、`/share/<key>/preview?path=` 在浏览器里显示它，都是检查以后跳转（302，不缓存）到文件的下载地址，每次算一次下载；没输密码时跳到分享页。`/shares/` 是「我的分享」。
 

@@ -105,6 +105,19 @@ class ApiTests(APITestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.ids(f"?search={text}"), [entry.pk for entry in expected])
 
+    def test_the_search_in_any_case_with_its_accents(self):
+        # The same on SQLite and MySQL (apps.core.filters.contains): SQLite's LIKE took only A-Z in any case, MySQL's
+        # utf8mb4_0900_ai_ci also left out accents and widths.
+        elodie = User.objects.create_user("u2", password="pw-u2-2026", nickname="Élodie")
+        moved = ActivityLog.objects.create(kind="move", actor=elodie, actor_name="u2", storage=self.storage,
+                                           storage_name="Ärger", path="/Café/a.txt", to_path="/Été/a.txt")
+        refused = ActivityLog.objects.create(kind="login_failed", target_name="Émile", ip="198.51.100.7")
+        for text, expected in (("ärger", [moved]), ("ÄRGER", [moved]), ("arger", []), ("café", [moved]), ("cafe", []),
+                               ("ÉTÉ", [moved]), ("ete", []), ("élodie", [moved]), ("elodie", []), ("@émile", [refused]),
+                               ("émile", [refused]), ("emile", [])):
+            with self.subTest(text=text):
+                self.assertEqual(self.ids(f"?search={text}"), [entry.pk for entry in expected])
+
     def test_queries_for_a_page(self):
         # The site's settings (the access control), the count, the entries with their users and storage sources.
         with self.assertNumQueries(3):

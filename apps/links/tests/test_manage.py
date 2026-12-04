@@ -95,6 +95,14 @@ class ShortLinkAdminTests(ManageTestCase):
         self.assertEqual(self.api("get", "short-links/", since="2026-1-1").status_code, 400)
         self.assertEqual(self.api("get", "short-links/", since=str(today), until=str(today - datetime.timedelta(days=1))).status_code, 400)
 
+    def test_the_path_in_any_case_with_its_accents(self):
+        # The same on SQLite and MySQL (only A-Z in any case on SQLite, accents and widths left out on MySQL).
+        upper = self.short_link_of(self.alice, "/Ärger.txt", key="Umlau1")
+        accented = self.short_link_of(self.alice, "/café.txt", key="Accen1")
+        for path, found in (("ärger", [upper.key]), ("ÄRGER", [upper.key]), ("arger", []), ("CAFÉ", [accented.key]), ("cafe", [])):
+            with self.subTest(path):
+                self.assertEqual(self.keys(path=path), found)
+
     def test_ordering(self):
         # By code points on both databases (SQLite's BINARY, MySQL's utf8mb4_bin for keys).
         self.assertEqual(self.keys(ordering="key"), ["Alpha1", "Gamma3", "beta22"])
@@ -230,6 +238,20 @@ class DownloadLogAdminTests(ManageTestCase):
         self.assertEqual(self.ids(user="b"), [self.one.pk])
         self.assertEqual(self.api("get", "download-logs/", user="x" * 151).status_code, 400)
         self.assertEqual(self.api("delete", "download-logs/", kind="page").json(), {"deleted": 1})
+
+    def test_text_in_any_case_with_its_accents(self):
+        # The same on SQLite and MySQL (only A-Z in any case on SQLite, accents and widths left out on MySQL), for
+        # the list and for deleting what it shows.
+        log = self.log("page", path="/Ärger/café.txt", username="Émile", user_agent="Navigateur Élan/1.0",
+                       referer="https://exemple.fr/Été")
+        for name, found, missed in (("path", "ärger/CAFÉ", "arger/cafe"), ("user", "émile", "emile"),
+                                    ("user_agent", "élan", "elan"), ("referer", "ÉTÉ", "ete")):
+            with self.subTest(name):
+                self.assertEqual(self.ids(**{name: found}), [log.pk])
+                self.assertEqual(self.ids(**{name: missed}), [])
+                self.assertEqual(self.api("delete", "download-logs/", **{name: missed}).json(), {"deleted": 0})
+        self.assertEqual(self.api("delete", "download-logs/", path="ÄRGER").json(), {"deleted": 1})
+        self.assertFalse(DownloadLog.objects.filter(pk=log.pk).exists())
 
     def test_delete_selected(self):
         self.assertEqual(self.api("post", "download-logs/delete/", {"ids": [self.one.pk, self.three.pk]}).json(),

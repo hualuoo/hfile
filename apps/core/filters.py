@@ -2,6 +2,8 @@ import operator
 from functools import reduce
 
 from django.db.models import Exists, OuterRef, Q
+from django.db.models.functions import Lower
+from django.db.models.lookups import Contains
 from django.utils.translation import gettext as _, ngettext
 from rest_framework import serializers
 from rest_framework.filters import OrderingFilter
@@ -12,6 +14,23 @@ from .query import TextParam, check_query
 
 ORDERING_MAX = 200  # characters in ?ordering=
 SEARCH_TERMS_MAX = 10  # words in ?search=: each one may be a join of its own (many-to-many fields)
+
+
+class Lowercase(Lower):
+    """LOWER(), every letter in lower case on SQLite too: there it is HFILE_LOWER(), Python's str.lower()
+    (config/backends/sqlite3/base.py), SQLite's own lower() only changes A-Z. MySQL's LOWER() does them all."""
+
+    def as_sqlite(self, compiler, connection, **extra_context):
+        return super().as_sql(compiler, connection, function="HFILE_LOWER", **extra_context)
+
+
+def contains(field, text):
+    """A condition for filter() (and | for either of two): the text column `field` (across a relation too,
+    owner__nickname) has `text` in it, letters in any case; accents and widths count (é isn't e, ａ isn't a).
+    The lists' text filters, and what deleting everything they show deletes: the same on SQLite and MySQL, both
+    sides in lower case and then compared as they are. icontains followed each database's rules: SQLite's LIKE
+    takes only A-Z in any case, MySQL's utf8mb4_0900_ai_ci also leaves out accents and widths."""
+    return Contains(Lowercase(field), text.lower())
 
 
 class _SearchParams(serializers.Serializer):

@@ -345,6 +345,30 @@ class CreateTests(ApiTestCase):
         self.assertIn("不用另外设置下载域名", response.json()["download_domain"][0])
 
 
+    def test_the_download_domain(self):
+        # The pages' CSP names its origin: the host is a domain name or an IP address, and nothing else; ";" or ","
+        # in it added a directive or a second policy to the header. A path stays (links are it + the file's path).
+        with tempfile.TemporaryDirectory() as folder:
+            for number, (value, saved) in enumerate((
+                ("https://dl.example.com:8443/files/", "https://dl.example.com:8443/files"),
+                ("http://192.168.1.5", "http://192.168.1.5"), ("http://[2001:db8::5]:8080", "http://[2001:db8::5]:8080"),
+                ("http://nas", "http://nas"), ("https://例子.中国/文件", "https://例子.中国/文件"),
+            )):
+                with self.subTest(value):
+                    response = self.client.post(f"{API}manage/storages/", {
+                        "key": f"disk{number}", "name": "本地", "type": "local", "config": {"root": folder},
+                        "download_domain": value}, format="json")
+                    self.assertEqual((response.status_code, response.json()["download_domain"]), (201, saved))
+            for value in ("https://dl.example;sandbox", "https://dl.example,script-src", "https://dl.example'", "https://dl_x.example",
+                          "https://-dl.example", "https://dl..example", "https://dl.example.", "https://☃.net", "https://1.2.3.999",
+                          f"https://{'a' * 64}.example"):
+                with self.subTest(value):
+                    response = self.client.post(f"{API}manage/storages/", {
+                        "key": "bad", "name": "本地", "type": "local", "config": {"root": folder}, "download_domain": value}, format="json")
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("域名不对", response.json()["download_domain"][0])
+
+
 class EditTests(ApiTestCase):
     def setUp(self):
         super().setUp()

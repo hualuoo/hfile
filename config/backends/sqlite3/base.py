@@ -4,6 +4,9 @@ The file holds password hashes, session keys and the storages' keys. Django's dr
 with the umask's mode, usually readable by every user of the machine. settings.DATABASES names
 this backend (config/database.py), so whichever command connects first (check, migrate,
 createsuperuser, backup, serve, the installer) makes it the same way.
+
+Each connection also gets HFILE_LOWER(), every letter in lower case as MySQL's LOWER() does (SQLite's
+own lower() only changes A-Z), for the lists' text filters (apps.core.filters.contains).
 """
 
 import os
@@ -19,7 +22,13 @@ class DatabaseWrapper(base.DatabaseWrapper):
         database = str(conn_params["database"])
         if not self.is_in_memory_db() and not database.startswith("file:"):
             owner_only(database)
-        return super().get_new_connection(conn_params)
+        connection = super().get_new_connection(conn_params)
+        connection.create_function("HFILE_LOWER", 1, _lower, deterministic=True)
+        return connection
+
+
+def _lower(text):
+    return text.lower() if isinstance(text, str) else text  # NULL stays NULL
 
 
 def owner_only(path, *, fix=False):

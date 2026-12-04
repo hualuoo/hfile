@@ -26,13 +26,13 @@ from typing import Any
 
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q
-from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.translation import gettext
 
 from apps.accounts.permissions import Permission
 from apps.activity import log as activity
 from apps.core import origin
+from apps.core.filters import contains
 from apps.core.times import iso
 from apps.files import transfer
 from apps.files.kinds import Kinds
@@ -359,10 +359,9 @@ def filtered(shares_qs, query: dict, *, now=None):
     now = now or timezone.now()
     keyword = query.get("keyword") or ""
     if keyword:
-        # Keys compare exactly (a binary collation on MySQL): a part typed in any case is looked for in their
-        # lower-case form, the same on both databases (API-17; as apps/links/manage_views.py's _key_contains).
-        shares_qs = shares_qs.annotate(_key_lower=Lower("key")).filter(
-            Q(_key_lower__contains=keyword.lower()) | Q(names__icontains=keyword))
+        # In any case, the same on both databases (apps.core.filters.contains): keys compare exactly otherwise (a
+        # binary collation on MySQL, API-17).
+        shares_qs = shares_qs.filter(contains("key", keyword) | contains("names", keyword))
     if query.get("storage"):
         shares_qs = shares_qs.filter(storage_id=query["storage"])
     status = query.get("status") or "all"
@@ -376,7 +375,7 @@ def filtered(shares_qs, query: dict, *, now=None):
         shares_qs = shares_qs.filter(created_at__lt=_start_of(query["until"] + datetime.timedelta(days=1)))
     user = query.get("user") or ""
     if user:
-        shares_qs = shares_qs.filter(Q(owner__username__icontains=user) | Q(owner__nickname__icontains=user))
+        shares_qs = shares_qs.filter(contains("owner__username", user) | contains("owner__nickname", user))
     return shares_qs.order_by("-created_at", "-id")
 
 

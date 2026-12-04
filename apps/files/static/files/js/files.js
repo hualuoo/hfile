@@ -1,4 +1,4 @@
-/* The file browser as a component (contract W4; documented in RUN/files/readme_notes.md):
+/* The file browser as a component (contract W4):
  *
  *   App.files.mount(element, options) -> browser
  *       options: { mode: 'browse' | 'share', source, path, storage, site, origin, crumbs, history,

@@ -346,6 +346,27 @@ class CharsetTests(NoCloseMixin, TestCase):
                     else:
                         self.assertEqual((headers["Content-Type"], answer.decode()), ("text/plain; charset=utf-8", message))
 
+    def test_the_refusals_are_in_the_requests_language(self):
+        # utf8_only answers before Django's LocaleMiddleware runs, and Django leaves the language of a request active
+        # in its thread when it ends: these were in the language of the thread's last request.
+        bad = "application/json; a*=zz-not-a-codec''x"
+
+        def refusal(last, **meta):
+            through_wsgi(self.app, "/api/v1/site/", HTTP_ACCEPT_LANGUAGE=last)  # the thread's last request
+            return json.loads(through_wsgi(self.app, "/api/v1/site/", content_type=bad, **meta)[2])["detail"]
+
+        chinese, english = "请求头 Content-Type 的格式不对。", "The Content-Type header is malformed."
+        self.assertEqual(refusal("en"), chinese)  # asking for nothing: the site's default
+        self.assertEqual(refusal("en", HTTP_ACCEPT_LANGUAGE="zh-CN,zh;q=0.9"), chinese)
+        self.assertEqual(refusal("zh-CN", HTTP_ACCEPT_LANGUAGE="en-US,en;q=0.9"), english)
+        # The language menu's choice first, in any case (as LocaleMiddleware reads it).
+        self.assertEqual(refusal("zh-CN", HTTP_ACCEPT_LANGUAGE="zh-CN", HTTP_COOKIE=f"{settings.LANGUAGE_COOKIE_NAME}=EN"), english)
+        status, _, body = through_wsgi(self.app, "/api/v1/session/", method="POST", content_type="application/json; charset=utf-16",
+                                       body=b"{}", HTTP_ACCEPT_LANGUAGE="en")
+        self.assertEqual((status, json.loads(body)["detail"]), (415, "The request body must be UTF-8: the charset in Content-Type can only be utf-8."))
+        status, _, body = through_wsgi(self.app, "/", content_type="text/plain; x=" + "a" * 10_001, HTTP_ACCEPT_LANGUAGE="en")
+        self.assertEqual((status, body.decode()), (400, "The Content-Type header is too long."))
+
 
 def not_a_codec():
     """A new name, which no codec has."""
@@ -529,6 +550,20 @@ class ApiErrorTests(APITestCase):
             text = str(field.default_error_messages[code]).format(input_type="str")
             response = api_exception_handler(ValidationError({"x": [ErrorDetail(text, code)]}), {})
             self.assertEqual(response.data, {"x": [f"要的是{wanted}，不是字符串。"]})
+
+    def test_only_the_sites_own_not_found_messages(self):
+        # Django's are English (get_object_or_404's "No User matches the given query.") or name what was asked for
+        # (a file's full path on the server), and some of them have a Chinese translation.
+        from django.http import Http404
+        from django.utils import translation
+
+        from .exceptions import ShownHttp404, api_exception_handler
+
+        for language, own, plain in (("zh-hans", "没有这个文件。", "没有找到。"), ("en", "No such file.", "Not found.")):
+            with self.subTest(language), translation.override(language):
+                self.assertEqual(api_exception_handler(ShownHttp404(translation.gettext("No such file.")), {}).data["detail"], own)
+                django_own = Http404(translation.gettext("“%(path)s” does not exist") % {"path": "/srv/hfile/media/x.png"})
+                self.assertEqual(api_exception_handler(django_own, {}).data["detail"], plain)
 
     def test_throttled(self):
         from rest_framework.exceptions import Throttled
