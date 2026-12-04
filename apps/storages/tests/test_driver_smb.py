@@ -666,7 +666,9 @@ class CutOffTests(unittest.TestCase):
         waiting.join(5)
         self.assertFalse(waiting.is_alive())
         self.assertEqual([type(error) for error in failed], [type(failed[0])])
-        self.assertIsInstance(failed[0], SMBException)
+        # smbprotocol's SMBConnectionClosed where shutting the socket down wakes its worker; on Windows the socket is
+        # closed under the worker's select(), which fails (OSError)
+        self.assertIsInstance(failed[0], (SMBException, OSError))
         self.assertFalse(connection.transport.connected)  # so the next call connects again (_logged_on())
 
 

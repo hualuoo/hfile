@@ -64,6 +64,7 @@ import errno
 import ipaddress
 import itertools
 import logging
+import os
 import re
 import secrets
 import socket
@@ -357,12 +358,19 @@ class SMBDriver(StorageDriver):
         """Shut down the sockets of `connections` and of the connections in the cache now: smbprotocol's worker thread
         then finds its connection closed and wakes every request waiting for an answer on it, which fail, and the
         next call opens a new one (_logged_on()). The socket is smbprotocol's Tcp._sock, shut down without the lock
-        that Tcp.close() takes first, which a send held up by a server that reads no more keeps."""
+        that Tcp.close() takes first, which a send held up by a server that reads no more keeps. On Windows shutting a
+        socket down doesn't wake the select() the worker waits in for each answer, so nothing failed and the site's
+        call waited on: there the socket is closed too, which wakes it, and taken for closed first (Tcp.connected), or
+        smbprotocol would close it again, fail, and keep the connection for the next call."""
         for connection in [*connections, *self._connection_cache.values()]:
-            sock = getattr(getattr(connection, "transport", None), "_sock", None)
+            transport = getattr(connection, "transport", None)
+            sock = getattr(transport, "_sock", None)
             if sock is not None:
                 with contextlib.suppress(OSError):  # closed already
                     sock.shutdown(socket.SHUT_RDWR)
+                if os.name == "nt":
+                    transport.connected = False
+                    sock.close()
 
     def _error(self, error: Exception) -> DriverError:
         from smbprotocol import exceptions as smb_errors  # noqa: PLC0415
