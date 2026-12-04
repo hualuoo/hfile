@@ -240,6 +240,21 @@ class CopyTests(BrowserTestCase):
         self.assertClean(page)
 
 
+class RecheckTests(FakeTypeMixin, BrowserTestCase):
+    def test_why_it_failed(self):
+        # 检查连接 in the list said why a storage failed to connect as "undefined": the reason went into the text
+        # under another name than its placeholder's.
+        admin = User.objects.create_superuser("boss", password="pw-boss-2026")
+        StorageSource.objects.create(key="od", name="OD", type="fake", config=config.encode(
+            FakeDriver, {"endpoint": "https://fake.example", "port": 21, "passive": True, "mode": "a"}))
+        FakeDriver.fail_check = "密码不对"
+        page = self.open(self.new_context(user=admin), "/manage/#storages")
+        page.get_by_role("button", name="更多操作：OD").click()
+        page.get_by_role("menuitem", name="检查连接").click()
+        expect(page.locator("#snackbar .snackbar-text")).to_have_text("「OD」连接失败：密码不对")
+        self.assertClean(page)
+
+
 class RuleTesterTests(BrowserTestCase):
     def test_a_wrong_root(self):
         # API-15: the rule test's 用户的根目录 has errors of its own, and says they are its. A wrong root was

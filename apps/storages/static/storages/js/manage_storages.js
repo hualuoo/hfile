@@ -404,7 +404,7 @@
     toast(interpolate(gettext('Checking "%(name)s"…'), { name: item.name }, true));
     try {
       const data = await api('POST', `${API}${item.id}/check/`);
-      toast(data.status && data.status.ok ? interpolate(gettext('"%(name)s" connects fine'), { name: item.name }, true) : interpolate(gettext('"%(name)s" failed to connect: %(message)s'), { name: item.name, value: data.status ? data.status.message : '' }, true),
+      toast(data.status && data.status.ok ? interpolate(gettext('"%(name)s" connects fine'), { name: item.name }, true) : interpolate(gettext('"%(name)s" failed to connect: %(message)s'), { name: item.name, message: data.status ? data.status.message : '' }, true),
         data.status && data.status.ok ? '' : 'error');
     } finally {
       show();
