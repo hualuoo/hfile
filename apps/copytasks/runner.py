@@ -4,7 +4,9 @@ A run has threads of its own, and only the first of them touches the task's row:
 
 - the run's thread (execute()) writes the progress into the task's row every TICK seconds, with the files that
   failed (CopyFailure) and the lines of the detailed log noted since (CopyLog: each file copied, skipped, tried again
-  or failed, as it happens); it ends the run when everything is done or the run must stop, and writes how it ended;
+  or failed, as it happens); it ends the run when everything is done or the run must stop, and writes how it ended.
+  Before each write it sends apps.files.signals.changed for the files written since, as the site's other writes do:
+  OnlyOffice's sessions of them end (an editor's next save would put back the content from before the copy);
 - the scanner walks the source folder, a folder at a time, depth first: it lists the folder, makes it in the target
   (or lists the one there) and puts the files to copy in a queue, deciding with the target's listing which ones are
   there already (the same name and size: same_file; the same name only: same_name). So the copying starts at once,
@@ -51,6 +53,7 @@ from django.db import DatabaseError, close_old_connections, connections, transac
 from django.utils import timezone, translation
 from django.utils.translation import gettext as _, gettext_lazy, ngettext
 
+from apps.files import signals as file_signals
 from apps.storages import instances
 from apps.storages.drivers import paths
 from apps.storages.drivers.base import (
@@ -199,12 +202,14 @@ class Run:
         self.ending: tuple[str, object] | None = None  # (status, message) of the first reason to stop
         self.grace = STOP_GRACE
         self.revisions: dict[int, int] = {}  # the storages' config_revision when the run began
+        self.target_storage: StorageSource | None = None  # its row (_drivers()), for apps.files.signals.changed
         self.scanned = False
         self._live = 0
         self._order = itertools.count()
         self._current: dict[int, _File] = {}
         self._failures: list[CopyFailure] = []
         self._lines: list[tuple] = []  # (at, kind, path, fields) of the log, not written yet (_write())
+        self._written: list[str] = []  # the target's paths of the files written, not announced yet (_announce())
         self._rate = _Rate()
         # The counts, under the lock.
         self.files_total = self.files_copied = self.files_skipped = self.files_failed = self.folders_failed = 0
@@ -261,12 +266,13 @@ class Run:
             self.bytes_finished += size or 0
             self._note(kind, path, size=size)
 
-    def _copied(self, state: _File, seconds: float) -> None:
+    def _copied(self, state: _File, seconds: float, written: str) -> None:
         with self.lock:  # and no longer under way, at once: a tick in between would count it twice
             self.files_copied += 1
             self.bytes_copied += state.size or 0
             self.bytes_finished += state.size or 0
             self._current.pop(state.order, None)
+            self._written.append(written)
             self._note(Kind.COPIED, state.path, size=state.size, seconds=seconds, attempts=state.attempt)
 
     def _retrying(self, state: _File, message: str, wait: float) -> None:
@@ -506,7 +512,7 @@ class Run:
                     if self.stop.wait(wait):
                         return
                     continue
-                self._copied(state, time.monotonic() - began)
+                self._copied(state, time.monotonic() - began, job.target)
                 return
         finally:
             with self.lock:
@@ -581,6 +587,7 @@ class Run:
     def tick(self, now) -> None:
         """Check what the database says (stopped by an admin, another run, the storages) and write the progress.
         Raises Superseded."""
+        self._announce()
         with transaction.atomic():
             # Locked (a 继续 locks it too, and waits): it can't take the task over between the two queries.
             status = (CopyTask.objects.select_for_update().filter(pk=self.task_id, run_id=self.run_id)
@@ -628,6 +635,14 @@ class Run:
                 self._lines[:0] = lines
             raise
 
+    def _announce(self) -> None:
+        """apps.files.signals.changed for the files written since the last time (see the top). Outside the
+        transactions: a receiver's error of the database mustn't undo the progress (send_robust() logs it)."""
+        with self.lock:
+            written, self._written = self._written, []
+        if written and self.target_storage is not None:
+            file_signals.changed.send_robust(sender=CopyTask, source=self.target_storage, paths=written)
+
     def progress(self, now, *, final: bool = False) -> dict:
         """The task's fields of the progress so far."""
         moment = time.monotonic()
@@ -660,6 +675,7 @@ class Run:
 
     def finish(self, now) -> None:
         """Write how the run ended: the reason it stopped, else done, or failed when files failed. Raises Superseded."""
+        self._announce()
         with self.lock:
             ending = self.ending
             failed, folders = self.files_failed, self.folders_failed
@@ -721,6 +737,8 @@ def _drivers(run: Run):
         if row is None:
             raise instances.StorageUnavailable(_("The storage source %(name)s was deleted.") % {"name": run.names[side]})
         run.revisions[row.pk] = row.config_revision
+        if side == TARGET:
+            run.target_storage = row
         try:
             drivers.append(instances.get(row))
         except instances.StorageUnavailable as error:

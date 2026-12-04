@@ -18,6 +18,8 @@ from django.utils import timezone, translation
 
 from apps.accounts.models import User
 from apps.activity.models import ActivityLog
+from apps.files import signals as file_signals
+from apps.office import sessions
 from apps.storages import config, drivers, instances
 from apps.storages.models import StorageSource
 
@@ -642,3 +644,42 @@ class LogTests(CopyTestCase):
             run._write()
         run._write()
         self.assertEqual(self.lines(task), [("started", ""), ("skipped", "/a.txt")])
+
+
+class OfficeSessionTests(CopyTestCase):
+    """The files a task writes are changed files, as after the site's other writes (apps.files.signals.changed):
+    their OnlyOffice sessions end. A session went on, and its editor's next save put back the content from before
+    the copy."""
+
+    def open(self, path, can_edit):
+        return sessions.open_session(self.target, path, user=self.admin, can_edit=can_edit,
+                                     entry=instances.get(self.target).stat(path))
+
+    def test_a_file_written_ends_its_sessions(self):
+        self.files(self.src, {"report.docx": b"PK\x03\x04 new content from the copy task"})
+        self.files(self.dst, {"report.docx": b"PK\x03\x04 old", "kept.docx": b"PK\x03\x04 kept"})
+        editing, viewing, kept = self.open("/report.docx", True), self.open("/report.docx", False), self.open("/kept.docx", True)
+        sessions.note_in_use(editing.key, True)  # status 1: somebody has it open in the editor
+        task = self.copy()
+        self.assertEqual(task.status, Status.DONE, task.message)
+        self.assertEqual((sessions.by_key(editing.key), sessions.by_key(viewing.key)), (None, None))
+        self.assertIsNotNone(sessions.by_key(kept.key))  # not written
+        self.assertNotEqual(self.open("/report.docx", True).key, editing.key)
+
+    def test_the_files_written(self):
+        """Sent by the run's thread, each tick and at the end, for the files written since: the target's paths, each
+        once; not those skipped."""
+        self.files(self.dst, {"backup/a.txt": b"alpha"})  # the same file: skipped
+        sent = []
+
+        def receiver(sender, source=None, paths=(), **kwargs):
+            sent.append((sender, source.pk, list(paths)))
+
+        file_signals.changed.connect(receiver)
+        self.addCleanup(file_signals.changed.disconnect, receiver)
+        with mock.patch.object(runner, "TICK", 0.01):
+            task = self.copy(target_path="/backup")
+        self.assertEqual(task.status, Status.DONE, task.message)
+        self.assertEqual({(sender, pk) for sender, pk, _paths in sent}, {(CopyTask, self.target.pk)})
+        self.assertEqual(sorted(path for _sender, _pk, paths in sent for path in paths),
+                         ["/backup/docs/b.txt", "/backup/docs/deep/c.bin", "/backup/zero.txt"])

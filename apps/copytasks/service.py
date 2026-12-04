@@ -15,6 +15,7 @@ from apps.storages import config as storage_config, instances
 from apps.storages.drivers import paths
 from apps.storages.drivers.base import DriverError
 from apps.storages.drivers.base import NotFound as Missing
+from apps.storages.drivers.local import LocalDriver
 from apps.storages.models import StorageSource
 
 from . import runner
@@ -100,9 +101,23 @@ def _entry(driver, path):
         raise ValidationError({"target_path": [error.message]}) from None
 
 
+def _new_folder_problem(driver, path) -> str:
+    """Why the target can't make the folders of `path` that aren't there yet (the task makes them), or "": their
+    names go by the rules for new names, as the source folder's does and the files API's new folders' do. The
+    folders there already are used as they are (only a name with a problem is looked up)."""
+    folder = paths.ROOT
+    for name in paths.segments(path):
+        folder = paths.join(folder, name)
+        problem = runner.name_problem(driver, name)
+        if problem and _entry(driver, folder) is None:
+            return problem
+    return ""
+
+
 def _check_folders(source, source_path, target, target_path) -> None:
     """The source folder is a folder, of a name the target can have; the target folder is one, or isn't there yet
-    (the task makes it), and so is the folder of that name in it (destination())."""
+    (the task makes it, and the folders above it that aren't there either: names the target can have), and so is
+    the folder of that name in it (destination())."""
     source_driver, target_driver = _driver(source, "source"), _driver(target, "target")
     try:
         entry = source_driver.stat(source_path)
@@ -120,6 +135,10 @@ def _check_folders(source, source_path, target, target_path) -> None:
     if target_path != paths.ROOT:
         entry = _entry(target_driver, target_path)
         if entry is None:
+            problem = _new_folder_problem(target_driver, target_path)
+            if problem:
+                raise ValidationError({"target_path": [
+                    _("The target storage source can't take this folder's name: %(error)s") % {"error": problem}]})
             return  # the task makes it, and the folder in it
         if not entry.is_dir:
             raise ValidationError({"target_path": [_("This is a file, not a folder.")]})
@@ -127,6 +146,28 @@ def _check_folders(source, source_path, target, target_path) -> None:
     if entry is not None and not entry.is_dir:
         raise ValidationError({"target_path": [_("This folder has a file of the same name as the source folder "
                                                  "(%(name)s).") % {"name": name}]})
+
+
+def _really_inside(driver, path: str, folder: str) -> bool:
+    """Whether the folder at `path` is the folder `folder` or inside it by where they really are. The local storage
+    follows the links inside its folder: with /lnk a link to /a, /lnk/a is /a/a. Its driver tells (_inside(), as for
+    its own copy() and move()); other storages are taken at their paths (paths.is_inside()). A folder the task is
+    to make is no link: it is where the folder above it that is there already is."""
+    if not isinstance(driver, LocalDriver):
+        return False
+    try:
+        found = driver._target(paths.segments(folder))
+        if found is None:
+            return False  # not there (yet)
+        while path != paths.ROOT:
+            try:
+                driver.stat(path)
+                break
+            except Missing:
+                path = paths.parent(path)
+        return driver._inside(found[0], path)
+    except DriverError:
+        return False  # the folders' own checks say what is wrong
 
 
 def create(data, user) -> CopyTask:
@@ -138,10 +179,15 @@ def create(data, user) -> CopyTask:
         raise ValidationError({"target": [NOT_WRITABLE]})
     source_path, target_path = data["source_path"], data["target_path"]
     into = destination(source_path, target_path)
+    apart = ValidationError({"target_path": [_("In the same storage source, neither the source folder nor its copy "
+                                               "(%(path)s) can be the other one or inside it.") % {"path": into}]})
     if source.pk == target.pk and (paths.is_inside(into, source_path) or paths.is_inside(source_path, into)):
-        raise ValidationError({"target_path": [_("In the same storage source, neither the source folder nor its copy "
-                                                 "(%(path)s) can be the other one or inside it.") % {"path": into}]})
+        raise apart
     _check_folders(source, source_path, target, target_path)
+    if source.pk == target.pk:
+        driver = _driver(source, "source")
+        if _really_inside(driver, into, source_path) or _really_inside(driver, source_path, into):
+            raise apart
     now = timezone.now()
     with transaction.atomic():
         task = CopyTask.objects.create(

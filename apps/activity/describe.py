@@ -14,11 +14,28 @@ from django.utils.dateparse import parse_datetime
 from django.utils.text import capfirst
 from django.utils.translation import gettext as _, ngettext, pgettext
 
+from apps.core.text import is_invisible
+
 from .models import ActivityLog
 
 Kind = ActivityLog.Kind
 
 SHOWN_NAMES = 3  # of a list, before "… (n in all)"
+
+
+def shown_name(name):
+    """A username as somebody typed it (at a login that failed, kept as it was), with the characters no account's
+    name may have that don't show or are controls (apps.core.text.is_invisible(): text-direction marks, zero-width
+    ones, line breaks, terminal escapes) written as \\u202e: "\\u202enimda" showed as "admin"."""
+    shown = []
+    previous = ""
+    for char in str(name):
+        if is_invisible(char, previous):
+            shown.append(f"\\u{ord(char):04x}" if ord(char) < 0x10000 else f"\\U{ord(char):08x}")
+        else:
+            shown.append(char)
+        previous = char
+    return "".join(shown)
 
 
 def _join(parts):
@@ -160,7 +177,7 @@ def _login_failed(entry, detail):
     # Single sign-on's reasons say where it was already.
     parts = [REASONS.get(reason, reason), "" if reason.startswith("sso_") else _login(entry, detail)]
     if detail.get("username"):
-        parts.append(_('typed "%(username)s"') % {"username": detail["username"]})
+        parts.append(_('typed "%(username)s"') % {"username": shown_name(detail["username"])})
     return _sentences(parts)
 
 
@@ -398,10 +415,12 @@ DESCRIBE = {
 }
 
 
-def describe(entry):
-    """The text of the entry's 详情, in the active language."""
+def describe(entry, detail=None):
+    """The text of the entry's 详情, in the active language; `detail`: the entry's as the reader may see it
+    (serializers.ActivitySerializer), by default all of it."""
     work = DESCRIBE.get(entry.kind)
-    detail = entry.detail if isinstance(entry.detail, dict) else {}
+    detail = entry.detail if detail is None else detail
+    detail = detail if isinstance(detail, dict) else {}
     return str(work(entry, detail)) if work else ""
 
 

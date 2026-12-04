@@ -10,6 +10,7 @@ from rest_framework.test import APIClient, APITestCase
 from apps.accounts import login as steps
 from apps.core.testing import admin_url
 
+from ..describe import describe
 from ..models import ActivityLog
 from ..testing import entries, logins, only_login
 
@@ -90,6 +91,25 @@ class RecordingTests(APITestCase):
         self.login("b" * 150, "wrong")
         first, second = entries()
         self.assertEqual((len(first.user_agent), len(second.target_name)), (500, 150))
+
+    def test_what_was_typed_shows_its_hidden_characters(self):
+        """A name typed at the login is kept as it was typed, and shows with its control and invisible characters
+        written as \\u escapes: "\\u202enimda" showed as "admin", line breaks and terminal escapes went into the
+        page as they were (SEC-07's class). An account's name can't have them."""
+        typed = ["\u202enimda", "alice\nroot", "x\x1b[31mred", "adm\u200bin", "tag\U000e0041", "ok-名字"]
+        for username in typed:
+            self.assertEqual(self.login(username, "whatever-1").status_code, 400)
+        self.assertEqual([entry.target_name for entry in entries()], typed)
+        boss = User.objects.create_superuser("boss", password="pw-boss-2026")
+        client = APIClient()
+        client.force_authenticate(boss)
+        results = client.get("/api/v1/manage/activity/").json()["results"]
+        self.assertEqual([entry["target"]["username"] for entry in reversed(results)],
+                         ["\\u202enimda", "alice\\u000aroot", "x\\u001b[31mred", "adm\\u200bin", "tag\\U000e0041", "ok-名字"])
+        # What was typed beside the account's name, too.
+        entry = ActivityLog(kind="login_failed", target=self.alice, target_name="alice",
+                            detail={"source": "site", "reason": "wrong_password", "username": "Alice\u202e"})
+        self.assertEqual(describe(entry), "密码不对；输入的是「Alice\\u202e」")
 
     def test_a_deleted_user_keeps_the_entries(self):
         self.login("alice", "pw-alice-2026")

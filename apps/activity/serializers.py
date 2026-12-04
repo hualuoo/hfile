@@ -5,13 +5,14 @@ import ipaddress
 from django.utils.translation import gettext as _, gettext_lazy
 from rest_framework import serializers
 
+from apps.accounts.managing import manager_refusal
 from apps.accounts.models import BUILTIN_NICKNAMES
 from apps.core.fields import StringField
 from apps.core.query import ChoiceParam, DateParam, IdParam, TextParam
 from apps.ipgeo.lookup import shown
 
 from . import log
-from .describe import describe, settings_group_label
+from .describe import describe, settings_group_label, shown_name
 from .models import ActivityLog
 
 Kind = ActivityLog.Kind
@@ -26,6 +27,8 @@ PAGES = {
 }
 SETTINGS_PAGES = {"site": "site", "view": "view", "link": "links", "proxy": "proxy", "security": "security",
                   "access": "access"}
+# An admin linked an id at a provider to a user, or unlinked it (detail["external_id"]).
+IDENTITY_KINDS = (Kind.LINK_IDENTITY, Kind.UNLINK_IDENTITY)
 
 
 def _section_label(key):
@@ -35,22 +38,25 @@ def _section_label(key):
 
 
 def _person(user, name):
-    """A user an entry names: {"id" (None once deleted), "username", "nickname", "kind"}."""
+    """A user an entry names: {"id" (None once deleted), "username", "nickname", "kind"}. Without an account, the
+    name may be what somebody typed at the login (shown_name())."""
     if user is None:
-        return {"id": None, "username": name, "nickname": "", "kind": ""} if name else None
+        return {"id": None, "username": shown_name(name), "nickname": "", "kind": ""} if name else None
     nickname = _(BUILTIN_NICKNAMES[user.kind]) if user.kind in BUILTIN_NICKNAMES else user.nickname
     return {"id": user.pk, "username": user.username, "nickname": nickname, "kind": user.kind}
 
 
 class ActivitySerializer(serializers.ModelSerializer):
     """One entry. `detail` as stored (codes and values), `detail_text` what it says in the page's language;
-    `page` the section of /manage/ it is about, if any."""
+    `page` the section of /manage/ it is about, if any. The id at a provider an admin linked or unlinked is only
+    for the readers who may manage that user (_shown_detail())."""
 
     kind_label = StringField(source="get_kind_display", read_only=True)
     category = serializers.SerializerMethodField()
     actor = serializers.SerializerMethodField()
     target = serializers.SerializerMethodField()
     storage = serializers.SerializerMethodField()
+    detail = serializers.SerializerMethodField()
     detail_text = serializers.SerializerMethodField()
     page = serializers.SerializerMethodField()
     ip_location = serializers.SerializerMethodField()
@@ -75,8 +81,26 @@ class ActivitySerializer(serializers.ModelSerializer):
             return {"id": None, "name": obj.storage_name, "key": ""} if obj.storage_name else None
         return {"id": obj.storage_id, "name": obj.storage_name or obj.storage.name, "key": obj.storage.key}
 
+    def _shown_detail(self, obj):
+        """The entry's detail as the reader may see it. A user's linked accounts are for the admins who may manage
+        that user (GET manage/users/{id}/identities/ answers the others 403, and binding one taken by a superuser
+        doesn't say whose: RA 提示-4), so the id at the provider is too; once the user is deleted (who may have been
+        an admin), for superusers."""
+        detail = obj.detail
+        if obj.kind not in IDENTITY_KINDS or not isinstance(detail, dict) or "external_id" not in detail:
+            return detail
+        reader = getattr(self.context.get("request"), "user", None)
+        if obj.target is None:
+            hidden = not getattr(reader, "is_superuser", False)
+        else:
+            hidden = reader is None or bool(manager_refusal(reader, obj.target))
+        return {key: value for key, value in detail.items() if key != "external_id"} if hidden else detail
+
+    def get_detail(self, obj):
+        return self._shown_detail(obj)
+
     def get_detail_text(self, obj):
-        return describe(obj)
+        return describe(obj, self._shown_detail(obj))
 
     def get_page(self, obj):
         if obj.kind == Kind.UPDATE_SETTINGS:

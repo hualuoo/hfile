@@ -1,6 +1,7 @@
 """The copy task API (apps/copytasks/views.py): admins only, what it checks before a task is made, and what the page
 gets back."""
 
+import os
 from unittest import mock
 
 from rest_framework.test import APIClient
@@ -75,13 +76,41 @@ class CreateTests(ApiTestCase):
                                           "相同文件：跳过，同名文件：跳过，重试 0 次")
 
     def test_defaults(self):
+        """What the body may leave out (not the paths); "" is the root, as "/" is."""
         with mock.patch.object(runner, "start_thread"):
-            response = self.client.post(API, {"source": self.source.pk, "target": self.target.pk}, format="json")
+            response = self.client.post(API, {"source": self.source.pk, "target": self.target.pk, "source_path": "",
+                                              "target_path": "/"}, format="json")
         self.assertEqual(response.status_code, 201, response.content)
         data = response.json()
         self.assertEqual((data["source_path"], data["target_path"], data["threads"], data["speed_limit"],
                           data["same_file"], data["same_name"], data["retries"]), ("/", "/", 4, 0, "skip", "overwrite", 3))
         self.assertEqual((data["status"], data["scanning"], data["can_stop"]), (Status.RUNNING, True, True))
+
+    def test_the_paths_are_needed(self):
+        """A path left out or misspelt was the root (API-01's class): the whole source storage was copied, or the
+        source folder into the target's root, over the files of the same name and another size there. A name
+        that isn't a setting was ignored (API-05's class): "sameName": "skip" made a task that overwrote them."""
+        self.files(self.dst, {"docs/b.txt": b"OLD CONTENT, other size"})
+        needed, unknown = "该字段是必填项。", "复制任务没有这一项设置。"
+        for body, errors in (
+            ({"source_path": "/docs", "targetPath": "/backup/2026"}, {"target_path": [needed], "targetPath": [unknown]}),
+            ({"sourcePath": "/docs", "target_path": "/"}, {"source_path": [needed], "sourcePath": [unknown]}),
+            ({}, {"source_path": [needed], "target_path": [needed]}),
+            ({"source_path": "/", "target_path": "/", "sameName": "skip"}, {"sameName": [unknown]}),
+        ):
+            with self.subTest(body=body):
+                response = self.client.post(API, {"source": self.source.pk, "target": self.target.pk, **body}, format="json")
+                self.assertEqual((response.status_code, response.json()), (400, errors))
+        # A form without them, too.
+        response = self.client.post(API, {"source": str(self.source.pk), "target": str(self.target.pk)}, format="multipart")
+        self.assertEqual((response.status_code, sorted(response.json())), (400, ["source_path", "target_path"]))
+        # 20 named at most, each name cut at 100 characters.
+        response = self.create(**{f"{n:02}" + "x" * 200: 1 for n in range(30)})
+        self.assertEqual((response.status_code, len(response.json()), {len(name) for name in response.json()}),
+                         (400, 20, {100}))
+        self.assertEqual(CopyTask.objects.count(), 0)
+        self.assertEqual((self.dst / "docs" / "b.txt").read_bytes(), b"OLD CONTENT, other size")
+        self.assertFalse((self.dst / "backup").exists())
 
     def test_refused(self):
         disabled = self.storage("off", "local", self.folder("off"), enabled=False)
@@ -118,6 +147,35 @@ class CreateTests(ApiTestCase):
                     self.assertEqual(response.json(), {field: [message]})
         self.assertEqual(CopyTask.objects.count(), 0)
 
+    def test_the_folders_it_makes(self):
+        """The folders of target_path that aren't there yet are made by the task: their names get the rules for new
+        names, as the files API's new folders and uploads do (SEC-07's class: text-direction marks, control
+        characters and \\ made it into the target). The folders there already are used as they are. Neither path
+        has a part of only dots between backslashes, as for the files API: a server on Windows takes /x\\..\\y for /y."""
+        refused = "目标存储源不能用这个文件夹的名字：{}"
+        bidi = "名字里不能有文字方向控制符（发现了 U+202E）：它会让名字显示成另一个样子。"
+        control = "名字里不能有换行、制表符这类控制字符。"
+        for target_path, problem in (("/invoice\u202etxt.exe/line\nbreak", bidi), ("/backup/line\nbreak", control),
+                                     ("/x\tx/y", control), ("/x\x1b[31m", control), ("/a\\b", "名字里不能有 \\。")):
+            with self.subTest(target_path=target_path):
+                response = self.create(source_path="/docs", target_path=target_path)
+                self.assertEqual((response.status_code, response.json()), (400, {"target_path": [refused.format(problem)]}))
+        for field, path in (("target_path", "/x\\..\\y"), ("source_path", "/docs\\..\\docs"), ("target_path", "/x\\ . ")):
+            with self.subTest(path=path):
+                response = self.create(**{field: path})
+                self.assertEqual((response.status_code, response.json()), (400, {field: ["路径不对：不能有 . 或 .. 这样的一段。"]}))
+        response = self.client.get(f"{API}folders/", {"storage": self.source.pk, "path": "/x\\..\\docs"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(CopyTask.objects.count(), 0)
+        self.assertEqual(list(self.dst.iterdir()), [])
+        # A folder there already keeps its name; one made in it doesn't get such a name.
+        self.files(self.dst, {"odd\u202ename/": None})
+        response = self.create(source_path="/docs", target_path="/odd\u202ename/x\u202ey")
+        self.assertEqual(response.json(), {"target_path": [refused.format(bidi)]})
+        with mock.patch.object(runner, "start_thread"):
+            response = self.create(source_path="/docs", target_path="/odd\u202ename/new")
+        self.assertEqual((response.status_code, response.json()["target_path"]), (201, "/odd\u202ename/new/docs"))
+
     def test_folders_of_one_storage_apart(self):
         """In the same storage source, the source folder and its copy (the folder of its name in the target folder)."""
         same = {"target": self.source.pk}
@@ -131,6 +189,31 @@ class CreateTests(ApiTestCase):
                     f"在同一个存储源里，源文件夹和复制出来的文件夹（{copy}）不能是同一个，也不能一个在另一个里面。"]})
         with mock.patch.object(runner, "start_thread"):
             for source_path, target_path, copy in (("/docs", "/docs-copy", "/docs-copy/docs"), ("/docs/deep", "/", "/deep")):
+                with self.subTest(source_path=source_path, target_path=target_path):
+                    response = self.create(source_path=source_path, target_path=target_path, **same)
+                    self.assertEqual((response.status_code, response.json()["target_path"]), (201, copy))
+
+    def test_folders_of_one_storage_apart_where_they_really_are(self):
+        """The local storage follows the links inside its folder: with /lnk a link to /a, copying /a into /lnk made
+        /a/a (and one more level with each 继续), and copying /a/sub into /lnk wrote each of its files over itself.
+        Told by where the folders really are, as the driver's own copy() does."""
+        same = {"target": self.source.pk}
+        self.files(self.src, {"a/f.txt": b"alpha-content", "a/sub/g.txt": b"gee", "a/x/x/": None, "b/": None})
+        os.symlink("a", self.src / "lnk")  # /lnk is /a
+        os.symlink("b", self.src / "lnkb")  # /lnkb is /b
+        before = self.tree(self.src / "a")
+        refused = [("/a", "/lnk", "/lnk/a"), ("/a/sub", "/lnk", "/lnk/sub"), ("/lnk/sub", "/a", "/a/sub"),
+                   ("/a", "/lnk/new/deeper", "/lnk/new/deeper/a"), ("/a/x/x", "/lnk", "/lnk/x")]
+        for source_path, target_path, copy in refused:
+            with self.subTest(source_path=source_path, target_path=target_path):
+                response = self.create(source_path=source_path, target_path=target_path, same_file="overwrite", **same)
+                self.assertEqual((response.status_code, response.json()), (400, {"target_path": [
+                    f"在同一个存储源里，源文件夹和复制出来的文件夹（{copy}）不能是同一个，也不能一个在另一个里面。"]}))
+        self.assertEqual(CopyTask.objects.count(), 0)
+        self.assertEqual(self.tree(self.src / "a"), before)
+        with mock.patch.object(runner, "start_thread"):
+            for source_path, target_path, copy in (("/a", "/lnkb", "/lnkb/a"), ("/lnk/sub", "/b", "/b/sub"),
+                                                   ("/a/sub", "/lnk/x", "/lnk/x/sub")):
                 with self.subTest(source_path=source_path, target_path=target_path):
                     response = self.create(source_path=source_path, target_path=target_path, **same)
                     self.assertEqual((response.status_code, response.json()["target_path"]), (201, copy))

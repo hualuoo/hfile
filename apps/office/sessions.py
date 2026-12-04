@@ -15,7 +15,8 @@ nobody has it open for editing) gets a new key: the Document Server would otherw
 of the old content, and a save from that copy would undo the change made outside the site.
 
 The keys at and below a changed path go when apps.files.signals.changed says so (forget_changed): renames,
-moves, deletes, uploads and text saves. Paths match by segments ("/a" is not "/ab"), compared exactly.
+moves, deletes, uploads, text saves and the files copy tasks write. Paths match by segments ("/a" is not
+"/ab"), compared exactly.
 All the keys of a storage go when an admin saves new params for it (another root, bucket or base path:
 the same path is another file then) or saves it disabled (storage_saved); deleting it deletes them with
 it (CASCADE). A session also remembers the storage's config_revision, which the open and the save

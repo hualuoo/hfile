@@ -8,6 +8,7 @@ from django.test import Client, TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from apps.sso.models import Identity, Provider
 from apps.storages.models import StorageSource
 
 from ..models import ActivityLog
@@ -133,3 +134,54 @@ class PageTests(TestCase):
         page = self.browser.get("/manage/").content.decode()
         self.assertNotIn('name="login_log"', page)
         self.assertNotIn("login_log", self.browser.get("/api/v1/manage/settings/security/").json())
+
+
+class ExternalIdTests(APITestCase):
+    """The id at a provider that an admin linked to a user or unlinked: only for admins who may manage that user, as
+    the user's linked accounts are (GET manage/users/{id}/identities/ answers the others 403). An admin who isn't a
+    superuser read a superuser's in the log."""
+
+    def setUp(self):
+        self.boss = User.objects.create_superuser("boss", password="pw-boss-2026")
+        self.root = User.objects.create_superuser("rootboss", password="pw-root-2026")
+        self.helper = User.objects.create_user("helper", password="pw-helper-2026", is_staff=True)
+        self.bob = User.objects.create_user("bob", password="pw-bob-2026")
+        gone = User.objects.create_user("gone", password="pw-gone-2026")
+        provider = Provider(code="gh", name="GitHub", client_id="cid", auth_url="https://idp.example.com/a",
+                            token_url="https://idp.example.com/t", userinfo_url="https://idp.example.com/u", id_field="id")
+        provider.save()
+        boss = APIClient()
+        boss.force_login(self.boss)
+        for user, external_id in ((self.root, "583231"), (self.bob, "777"), (self.helper, "4242"), (gone, "999")):
+            response = boss.post(f"/api/v1/manage/users/{user.pk}/identities/",
+                                 {"provider": provider.pk, "external_id": external_id}, format="json")
+            self.assertEqual(response.status_code, 201, response.content)
+        identity = Identity.objects.get(user=self.root)
+        self.assertEqual(boss.delete(f"/api/v1/manage/users/{self.root.pk}/identities/{identity.pk}/").status_code, 204)
+        gone.delete()
+
+    def read(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        response = client.get(URL, {"category": "users"})
+        self.assertEqual(response.status_code, 200)
+        return response, sorted((entry["kind"], entry["target"]["username"], entry["detail"].get("external_id"),
+                                 entry["detail_text"]) for entry in response.json()["results"])
+
+    def test_for_whoever_may_manage_the_user(self):
+        response, seen = self.read(self.helper)
+        self.assertEqual(seen, [
+            ("link_identity", "bob", "777", "GitHub 777"),
+            ("link_identity", "gone", None, "GitHub"),  # deleted: maybe an admin
+            ("link_identity", "helper", "4242", "GitHub 4242"),  # their own
+            ("link_identity", "rootboss", None, "GitHub"),
+            ("unlink_identity", "rootboss", None, "GitHub"),
+        ])
+        self.assertNotIn("583231", response.content.decode())
+        self.assertNotIn("999", response.content.decode())
+        _response, seen = self.read(self.boss)
+        self.assertEqual(seen, [
+            ("link_identity", "bob", "777", "GitHub 777"), ("link_identity", "gone", "999", "GitHub 999"),
+            ("link_identity", "helper", "4242", "GitHub 4242"), ("link_identity", "rootboss", "583231", "GitHub 583231"),
+            ("unlink_identity", "rootboss", "583231", "GitHub 583231"),
+        ])
