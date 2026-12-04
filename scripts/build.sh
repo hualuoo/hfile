@@ -28,7 +28,8 @@ fi
 mkdir -p "${1:-$ROOT/dist}"
 OUT="$(cd "${1:-$ROOT/dist}" && pwd)"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# With the copies of the program and its licenses that didn't make it into $OUT (see the end).
+trap 'rm -rf "$WORK" "$OUT/.hfile$exe.new" "$OUT/.hfile-licenses.txt.new"' EXIT
 SRC="$WORK/src"
 mkdir "$SRC"
 git -C "$ROOT" archive --format=tar HEAD | tar -x -C "$SRC"
@@ -105,6 +106,11 @@ args+=(--exclude-module rest_framework.test --exclude-module requests --exclude-
 # use would put in (Django's Jinja2 template backend, YAML serializer and test runner, httpx's command line):
 # HFile uses none of it.
 args+=(--exclude-module jinja2 --exclude-module markupsafe --exclude-module yaml --exclude-module click --exclude-module tblib)
+# Likewise WsgiDAV's defusedxml (Pillow's Image.getxmp() would read XMP with it); the pywin32 that the tests' docker
+# (moto's) installs on Windows (logging's NTEventLogHandler would write to the event log with it); and setuptools,
+# which only PyInstaller needs: segno's import of importlib_metadata, for Pythons before 3.10, finds setuptools'
+# copy of it, and with setuptools came conda's wheel and a runtime hook that imported setuptools at every start.
+args+=(--exclude-module defusedxml --exclude-module win32evtlog --exclude-module win32evtlogutil --exclude-module setuptools)
 # The font the captcha pictures are drawn with (apps/captchas/images.py) is a data file of the captcha package.
 args+=(--collect-data captcha)
 # Time zones and CA certificates for systems without them (config/frozen.py). zoneinfo reads
@@ -152,8 +158,9 @@ assert ssl.create_default_context().cert_store_stats()['x509_ca'], 'no CA certif
 from django.db.backends.mysql import base
 import importlib.util
 for name in ('moto', 'boto3', 'botocore', 'wsgidav', 'pyftpdlib', 'flask', 'responses', 'rest_framework.test',
-             'requests', 'urllib3', 'OpenSSL', 'jinja2', 'markupsafe', 'yaml', 'click', 'tblib', 'playwright', 'greenlet'):
-    assert importlib.util.find_spec(name) is None, name + ' (only the tests use it) went into the program'
+             'requests', 'urllib3', 'OpenSSL', 'jinja2', 'markupsafe', 'yaml', 'click', 'tblib', 'playwright', 'greenlet',
+             'defusedxml', 'win32evtlog', 'pywintypes', 'setuptools', 'wheel'):
+    assert importlib.util.find_spec(name) is None, name + ' (only the tests or the build use it) went into the program'
 import codecs, encodings
 try:
     codecs.lookup('hfile-no-such-codec')
@@ -163,10 +170,12 @@ assert 'hfile_no_such_codec' not in encodings._cache, 'the names of unknown code
 "
 # Every migration went in: on an empty database the program lists the ones the source code has. One
 # missing would make it miscount what to upgrade (a database "newer" than the program, or tables
-# never made).
+# never made). The database is an empty file: upgrade --check doesn't make a missing one.
 rm -f "$WORK"/hfile.sqlite3*
+: > "$WORK/hfile.sqlite3"
 expected="$( { "$PYTHON" manage.py --config "$WORK/config.toml" upgrade --check || true; } | grep '^  ' || true)"
 rm -f "$WORK"/hfile.sqlite3*
+: > "$WORK/hfile.sqlite3"
 found="$( { "$BIN" --config "$WORK/config.toml" upgrade --check || true; } | grep '^  ' || true)"
 if [ -z "$expected" ] || [ "$found" != "$expected" ]; then
   echo "打包出的程序列出的迁移和源码的不一样：" >&2
@@ -293,13 +302,18 @@ print(f"打包出的程序能提供网页：首页和样式表、接口、登录
 PY
 
 # The license texts of everything that went in (BUILD-05), to publish with the program. The script is a tool
-# like this one, next to it; HFile's own LICENSE and NOTICE are those of the commit.
+# like this one, next to it; HFile's own LICENSE and NOTICE are those of the commit. It also stops the build when a
+# Python library went in that the commit's requirements.lock hasn't: one the environment has besides it, which the
+# tests never ran with (lock.py --check, at the start, compares only what requirements*.txt require).
 "$PYTHON" "$ROOT/scripts/licenses.py" "$WORK/build/hfile" "$SRC" "$WORK/dist/hfile-licenses.txt"
 
-# Every check passed: now the program and its licenses take the place of those in $OUT (BUILD-02), each
-# copied next to its old one first and then renamed over it.
+# Every check passed: now the program and its licenses take the place of those in $OUT (BUILD-02). Both are
+# copied next to their old ones first, then renamed over them: when a copy fails (a full disk), $OUT keeps the old
+# pair, not the new program with the old licenses.
 for file in "hfile$exe" hfile-licenses.txt; do
   cp "$WORK/dist/$file" "$OUT/.$file.new"
+done
+for file in "hfile$exe" hfile-licenses.txt; do
   mv -f "$OUT/.$file.new" "$OUT/$file"
 done
 echo "已生成：$OUT/hfile$exe（提交 $commit），许可证在 $OUT/hfile-licenses.txt"

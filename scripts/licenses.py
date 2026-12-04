@@ -9,6 +9,10 @@ files PyInstaller leaves in its work folder, which list every module, extension 
 path it was taken from. The native libraries of the system or of conda (OpenSSL, SQLite, the MySQL client
 library, Pillow's image libraries) belong to no Python distribution: they are named at the end.
 
+It stops instead (exit status 1) when one of those libraries isn't in requirements.lock: scripts/lock.py --check
+compares the environment only with what requirements*.txt require, and a package the build's environment has
+besides them (conda's wheel, say) went into the program without the tests having run with it.
+
 A release has one license file for all its programs (.github/workflows/release.yml):
 
     python scripts/licenses.py merge <file to write> <program>-licenses.txt...
@@ -56,6 +60,16 @@ def owners():
     return found
 
 
+def not_locked(dists, lock_file):
+    """The names of the distributions `dists` that the requirements.lock at `lock_file` hasn't."""
+    # lock.py, next to this one, needs packaging: the build's environment has it, the release's merge may not.
+    from lock import locked
+    from packaging.utils import canonicalize_name
+
+    pins = locked(lock_file)
+    return sorted(dist.metadata["Name"] for dist in dists if canonicalize_name(dist.metadata["Name"]) not in pins)
+
+
 def section(title, texts):
     """A title, then each (name, text)."""
     lines = [LINE, title, LINE]
@@ -72,6 +86,10 @@ def main(work, source, out):
         dist = by_path.get(path)
         if dist is not None:
             dists.setdefault(dist.metadata["Name"].lower(), dist)
+    if untested := not_locked(dists.values(), Path(source, "requirements.lock")):
+        sys.exit(f"这些 Python 库进了程序，requirements.lock 里却没有（打包的环境里另外装的，测试没有用过它们）：{'、'.join(untested)}。"
+                 "HFile 用不到的，在 scripts/build.sh 里用 --exclude-module 排除；要用的，写进 requirements.txt，"
+                 "再运行 python scripts/lock.py。")
     # Python's library (lib/python3.12; Lib on Windows, with its extensions in DLLs), and its license there or,
     # on Windows, next to python.exe: LICENSE_PYTHON.txt with conda-forge's Python, LICENSE.txt with
     # python-build-standalone's (Windows on Arm, .github/actions/windows-arm64-python).

@@ -156,7 +156,9 @@ def _main(argv, default_command):
         say(str(error))
         return 1
     os.environ[configfile.ENV_VAR] = str(path)  # for settings.py, here and in what this starts
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    # HFile's settings whatever the environment says: a DJANGO_SETTINGS_MODULE there is another Django program's
+    # (its EnvironmentFile, an image's ENV). Which settings file is --config's or HFILE_CONFIG's alone.
+    os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings"
 
     if command == "serve" and os.environ.get(CHILD) != "1":
         return supervise([*own_command(program), *args])

@@ -16014,6 +16014,16 @@ msgstr "数据库已经是 %(version)s 版的，不用升级。"
 
 #: apps/upgrades/management/commands/upgrade.py
 #, python-format
+msgid ""
+"Can't read the database file %(path)s: it doesn't exist. Check file in "
+"[database] of the settings file config.toml; for a new database, run upgrade "
+"without --check, which creates it."
+msgstr ""
+"读不了数据库文件 %(path)s：文件不存在。检查设置文件 config.toml 里 "
+"[database] 的 file；要新建数据库的话，运行不带 --check 的 upgrade，它会建好。"
+
+#: apps/upgrades/management/commands/upgrade.py
+#, python-format
 msgid "Program version: %(version)s"
 msgstr "程序版本：%(version)s"
 

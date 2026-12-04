@@ -148,7 +148,8 @@ def _rate() -> int:
 
 def _close_database() -> None:
     """The request's database connections, closed once its answer streams: a long download doesn't hold one
-    (the pool's threads close them anyway when the request ends). Not one in a transaction (a test's)."""
+    (the pool's threads close them anyway when the request ends). Again after each read of the speed on the way
+    (_rate()), which opens one once the settings' cache has expired. Not one in a transaction (a test's)."""
     for connection in connections.all(initialized_only=True):
         if not connection.in_atomic_block:
             connection.close()
@@ -171,6 +172,7 @@ class Metered:
                 first = False
             if time.monotonic() - read >= RATE_EVERY:
                 rate, read = _rate(), time.monotonic()
+                _close_database()
             if not rate:
                 yield chunk
                 continue

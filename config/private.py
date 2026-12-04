@@ -21,10 +21,20 @@ def made(path, *, folder=False):
 
 
 def mkdir(path):
-    """Path(path).mkdir(mode=0o700, parents=True, exist_ok=True); on Windows the folder, when this makes it,
-    gets an access list of its own for that (made())."""
+    """Path(path).mkdir(mode=0o700, parents=True, exist_ok=True), except that the folders above it that this makes
+    are 700 too: mkdir() gives its mode to the last one only, and the others took the umask's (755 shows the names
+    in them to every user). On Windows each folder this makes gets an access list of its own for that (made()).
+    Folders that were there are left as they are."""
     path = Path(path)
-    existed = path.is_dir()
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not existed:
+    try:
+        path.mkdir(mode=0o700)
+    except FileNotFoundError:  # the folder above it is missing too
+        if path.parent == path:
+            raise
+        mkdir(path.parent)
+        mkdir(path)
+    except OSError:  # there already; or not a folder, or not allowed, which this says
+        if not path.is_dir():
+            raise
+    else:
         made(path, folder=True)

@@ -500,6 +500,23 @@ class CommandLineTests(TempDirMixin, SimpleTestCase):
         self.assertNotIn("CommandError", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_upgrade_check_on_a_database_file_that_isnt_there(self):
+        # It only looks: it made the file (an empty database, 600), and then said an upgrade was needed, also when
+        # [database] file had a typo. Now it says the file isn't there, with the exit status of a database it can't read.
+        self.write(f'[database]\nfile = "site.sqlite3"\n[site]\nsecret_key = "{KEY}"\n')
+        database = self.dir / "site.sqlite3"
+        for env, said in (({}, f"读不了数据库文件 {database}：文件不存在。"),
+                          ({"LANG": "en_US.UTF-8"}, f"Can't read the database file {database}: it doesn't exist.")):
+            with self.subTest(**env):
+                r = run("manage.py", "--config", self.path, "upgrade", "--check", **env)
+                self.assertEqual((r.returncode, r.stdout), (4, ""), r.stderr)
+                self.assertTrue(r.stderr.startswith(said), r.stderr)
+                self.assertEqual(sorted(path.name for path in self.dir.iterdir()), ["config.toml"])
+        database.touch()  # an empty file is an empty database: it needs every migration
+        r = run("manage.py", "--config", self.path, "upgrade", "--check")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("  accounts.0001_initial\n", r.stdout)
+
     def test_ctrl_c_while_the_site_starts(self):
         """Ctrl+C in the site's process (serve's child) while it starts, here as Django begins loading the apps,
         ends it as one while it serves does: with 0, without KeyboardInterrupt's traceback (and, in the single
@@ -594,6 +611,18 @@ class CommandLineTests(TempDirMixin, SimpleTestCase):
         )
         r = run("-c", script)
         self.assertEqual((r.stdout, r.stderr), ("raised not\nraised\n", ""))
+
+    def test_another_programs_settings_module(self):
+        # Only --config and HFILE_CONFIG say where HFile's settings are. A DJANGO_SETTINGS_MODULE in the environment
+        # is another Django program's (its EnvironmentFile, an image's ENV): it was taken instead of HFile's, and the
+        # program ended with a traceback, or ran with that program's settings.
+        self.write(f'[site]\nsecret_key = "{KEY}"\n')
+        for module in ("other.settings", "django.conf.global_settings"):
+            with self.subTest(module=module):
+                r = run("manage.py", "--config", self.path, "shell", "-c",
+                        "from django.conf import settings; print(settings.CONFIG_FILE)", DJANGO_SETTINGS_MODULE=module)
+                self.assertEqual((r.returncode, r.stdout.splitlines()[-1:]), (0, [str(self.path)]), r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
 
     def test_a_missing_file_is_created(self):
         r = run("manage.py", "--config", self.path, "check")

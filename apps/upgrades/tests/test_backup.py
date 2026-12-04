@@ -5,6 +5,7 @@ import datetime
 import gzip
 import io
 import os
+import stat
 import time
 import unittest
 from decimal import Decimal
@@ -160,6 +161,21 @@ class BackupTests(UpgradeTestBase):
                                                "SET @OLD_TIME_ZONE = @@TIME_ZONE, TIME_ZONE = '+00:00';"])
         else:  # for the sqlite3 program: one transaction, foreign keys checked at the end
             self.assertEqual((statements[:2], statements[-1]), (["PRAGMA foreign_keys = OFF;", "BEGIN;"], "COMMIT;"))
+
+    def test_the_folders_it_makes(self):
+        # Every folder it makes is the owner's: those above the backup's folder took the umask's mode (755 shows the
+        # names in them to every user), as Path.mkdir(parents=True) gives its mode to the last one only. One that was
+        # there already keeps its own.
+        there = self.dir / "there"
+        there.mkdir()
+        there.chmod(0o755)
+        path = there / "a" / "b" / "c" / "all.sql.gz"
+        backup.dump(path)
+        assert_private(self, path)
+        for folder in (there / "a", there / "a" / "b", there / "a" / "b" / "c"):
+            assert_private(self, folder, 0o700)
+        if os.name != "nt":  # Windows: no modes
+            self.assertEqual(stat.S_IMODE(there.stat().st_mode), 0o755)
 
     def test_a_failed_backup_leaves_no_file(self):
         some_data()

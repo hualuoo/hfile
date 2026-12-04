@@ -1,11 +1,13 @@
 """manage.py upgrade: by hand, what a new version does when it starts (apps/upgrades/service.py).
 
 `upgrade --check` only looks. Its exit status: 0 nothing to do, 1 an upgrade is needed, 2 the
-database is newer than the program, 3 it isn't HFile's, 4 it can't be read at all.
+database is newer than the program, 3 it isn't HFile's, 4 it can't be read at all (SQLite's file isn't there, say).
 """
 
+import os
+
 from django.core.management.base import BaseCommand, CommandError
-from django.db import DatabaseError
+from django.db import DatabaseError, connection
 from django.utils import timezone
 from django.utils.translation import gettext as _, ngettext
 
@@ -37,6 +39,8 @@ class Command(BaseCommand):
     def handle(self, *args, check=False, **options):
         if not check and (problem := site_running("upgrade")):  # the site would run on tables changing under it
             raise CommandError(problem)
+        if check and (problem := self.missing_file()):
+            raise CommandError(problem, returncode=UNREADABLE)
         service.stop_on_sigterm()  # stopped mid-way, the backup still goes back in
         try:
             if check:
@@ -52,6 +56,17 @@ class Command(BaseCommand):
                 raise SystemExit(code)
         elif row is None:
             self.stdout.write(_("The database is at version %(version)s already; no upgrade needed.") % {"version": VERSION})
+
+    @staticmethod
+    def missing_file():
+        """What to say when SQLite's database file isn't there, else "". Looking would make it, as every connection
+        does (config/backends/sqlite3/base.py): an empty database, which needs an upgrade, also where [database]
+        file has a typo."""
+        path = connection.settings_dict["NAME"]
+        if connection.vendor != "sqlite" or connection.is_in_memory_db() or os.path.exists(path):
+            return ""
+        return _("Can't read the database file %(path)s: it doesn't exist. Check file in [database] of the settings file "
+                 "config.toml; for a new database, run upgrade without --check, which creates it.") % {"path": path}
 
     def report(self):
         current = service.status()

@@ -67,6 +67,35 @@ class SpeedTests(SimpleTestCase):
             self.assertAlmostEqual(speed.wait("1.2.3.4", 10240, 10240), 0.85)
 
 
+class MeteredTests(SimpleTestCase):
+    def test_a_long_download_holds_no_database_connection(self):
+        # Its first chunk closes the request's database connection; but every RATE_EVERY seconds the speed is read
+        # again, and once the settings' cache had expired that opened one, held to the end of the download: three
+        # files more with SQLite (`hfile serve` counted none for it), with MySQL one of its connections each.
+        clock = Clock()
+        database = types.SimpleNamespace(open=True, in_atomic_block=False)  # the request's
+        database.close = lambda: setattr(database, "open", False)
+
+        def load():  # SiteSettings from the database: their cache has expired
+            database.open = True
+            return types.SimpleNamespace(proxy_ip_speed=0)
+
+        def stream():
+            for _ in range(4):
+                yield b"x"
+                clock.sleep(limits.RATE_EVERY)  # a slow client
+
+        opened = []
+        with (
+            mock.patch.object(limits, "time", clock),
+            mock.patch.object(SiteSettings, "load", load),
+            mock.patch.object(limits, "connections", types.SimpleNamespace(all=lambda initialized_only: [database])),
+        ):
+            for _chunk in limits.Metered(stream(), limits.Ticket(1, "1.2.3.4")):
+                opened.append(database.open)
+        self.assertEqual(opened, [False] * 4)
+
+
 class LimitTestCase(DownloadTestCase):
     def setUp(self):
         super().setUp()

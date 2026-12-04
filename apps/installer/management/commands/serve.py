@@ -45,6 +45,9 @@ STOP_WAIT = 30  # seconds the requests in hand may take to finish once asked to 
 # A connection is an open file, and one sending a static file or an upload has that file open too. Besides
 # them the site has a few of its own (the console, the listening sockets, waitress's pipe), and each thread
 # a few: a database connection (three files with SQLite), a file it reads or writes, a connection to a storage.
+# A download through the site is answered on a thread of apps/files/pool.py's, which has those too (and the
+# temporary file waitress keeps the rest of a long answer in): the pool has up to pool.MOST threads, as many as
+# there may be connections, so at worst every connection has one.
 FILES_PER_CONNECTION = 2
 FILES_OF_ITS_OWN = 32
 FILES_PER_THREAD = 6
@@ -52,16 +55,18 @@ FILES_PER_THREAD = 6
 
 def connection_limit(threads):
     """CONNECTION_LIMIT, or fewer when the process may not open files enough for them (OPS-05: systemd lets a
-    service open 1024, its soft limit). The soft limit is raised first, as far as needed and the hard one allows."""
+    service open 1024, its soft limit), each a download on a thread of the pool's at worst. The soft limit is
+    raised first, as far as needed and the hard one allows."""
     if resource is None:
         return CONNECTION_LIMIT
     besides = FILES_OF_ITS_OWN + FILES_PER_THREAD * threads
+    each = FILES_PER_CONNECTION + FILES_PER_THREAD
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    wanted = min(besides + FILES_PER_CONNECTION * CONNECTION_LIMIT, hard)
+    wanted = min(besides + each * CONNECTION_LIMIT, hard)
     if soft < wanted:
         resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
         soft = wanted
-    return min(CONNECTION_LIMIT, (soft - besides) // FILES_PER_CONNECTION)
+    return min(CONNECTION_LIMIT, (soft - besides) // each)
 
 
 def _stop(signum, frame):

@@ -38,7 +38,7 @@ def _django():
     path = configfile.locate()
     configfile.create(path)
     os.environ[configfile.ENV_VAR] = str(path)
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings"  # not another Django program's, as config/cli.py says
     import django
 
     django.setup()

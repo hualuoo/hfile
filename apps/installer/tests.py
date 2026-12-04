@@ -194,17 +194,20 @@ class ServeBannerTests(TempHomeMixin, SimpleTestCase):
         # OPS-05: up to 1000 connections, but systemd lets a service open 1024 files (its soft limit), and the
         # site has others open too: they ran out first, and waitress filled the log with errors. The soft
         # limit is raised, as far as the hard one allows; the connections are fewer when that isn't enough.
+        # A connection may be a download through the site, on a thread of the pool's (apps/files/pool.py), which has
+        # files of its own as waitress's threads have: counted for none, long downloads ran out of files first too.
         def limit(soft, hard, threads=8):
             open_files = mock.Mock(RLIMIT_NOFILE=7, **{"getrlimit.return_value": (soft, hard)})
             with mock.patch.object(serve, "resource", open_files), mock.patch.object(serve, "CONNECTION_LIMIT", 1000):
                 return serve.connection_limit(threads), open_files.setrlimit.call_args_list
 
-        needed = 32 + 6 * 8 + 2 * 1000  # its own files, each thread's, two for each connection
+        each = 2 + 6  # a connection's two, and its download's thread of the pool's at worst
+        needed = 32 + 6 * 8 + each * 1000  # its own files, each thread's, each connection's
         self.assertEqual(limit(1024, 524288), (1000, [mock.call(7, (needed, 524288))]))
-        self.assertEqual(limit(1024, 1500), ((1500 - 32 - 48) // 2, [mock.call(7, (1500, 1500))]))
-        self.assertEqual(limit(1024, 1024), ((1024 - 32 - 48) // 2, []))
+        self.assertEqual(limit(1024, 1500), ((1500 - 32 - 48) // each, [mock.call(7, (1500, 1500))]))
+        self.assertEqual(limit(1024, 1024), ((1024 - 32 - 48) // each, []))
         self.assertEqual(limit(65536, 65536), (1000, []))  # plenty: left as it is
-        self.assertEqual(limit(1024, 1024, threads=64), ((1024 - 32 - 6 * 64) // 2, []))
+        self.assertEqual(limit(1024, 1024, threads=64), ((1024 - 32 - 6 * 64) // each, []))
         with mock.patch.object(serve, "resource", None):  # Windows: no such limit
             self.assertEqual(serve.connection_limit(8), serve.CONNECTION_LIMIT)
 
