@@ -10,8 +10,8 @@ Written against smbprotocol 1.17.0, the version requirements.lock pins. It repla
 - smbclient._io.SMBFileTransaction.commit, where a compound request goes out. Each one is recorded (`requests`) and
   carried out on `share`, an in-memory share that ignores case as Windows and Samba do: opens by the mode (r, w, x),
   the queries of smbclient.stat(), renames, deletes and attributes;
-- SMBRawIO.readinto and write, SMBDirectoryIO.query_directory, and smbprotocol.open.Open.close and flush, which send
-  requests of their own.
+- SMBRawIO.readinto and write, SMBDirectoryIO.query_directory (which lists what the search pattern matches, as
+  FakeSMB's search_matches()), and smbprotocol.open.Open.close and flush, which send requests of their own.
 There is no server-side copy (FSCTL_SRV_REQUEST_RESUME_KEY is STATUS_NOT_SUPPORTED), so smbclient.shutil.copyfile
 copies through reads and writes, its own fallback.
 
@@ -19,14 +19,25 @@ copies through reads and writes, its own fallback.
     wire.share.put("docs\\a.txt", b"data")   # paths in the share, separated by \\
     wire.drop()                              # the server closed every connection
 
+listed(name) is an entry of a listing as the server sends it, for a test that patches query_directory to list
+something odd.
+
 Knobs: users ({username: password}), guest (whether the guest account may log on), refuse_execute (opens of an
-existing file asking only for FILE_EXECUTE are refused, as Samba refuses them on a file without execute permission).
+existing file asking only for FILE_EXECUTE are refused, as Samba refuses them on a file without execute permission),
+pause (seconds before each answer: of a request, a read, a write, an entry of a listing; a slow but steady server),
+stalled (paths in the share whose requests the server never answers, nor those of what is in them: a NAS that hangs)
+and stall_logons (no answer to logging on either). A request without an answer waits, as smbprotocol's receive()
+does, until its connection is shut down, which makes smbprotocol's worker thread find it closed, then fails as
+smbprotocol's then does (SMBConnectionClosed); each connection has a socket for that (transport._sock, as
+smbprotocol's Tcp), and waits 5 seconds at most, so that a driver that never shuts it down fails its test.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import itertools
+import select
+import socket
 import time
 from collections import OrderedDict
 from typing import Any
@@ -35,7 +46,7 @@ from unittest import mock
 import smbclient._io as smb_io
 import smbclient._pool as smb_pool
 from smbprotocol.connection import Dialects
-from smbprotocol.exceptions import SMBAuthenticationError, SMBException, SMBOSError
+from smbprotocol.exceptions import SMBAuthenticationError, SMBConnectionClosed, SMBException, SMBOSError
 from smbprotocol.file_info import (
     FileAttributeTagInformation,
     FileBasicInformation,
@@ -59,11 +70,26 @@ from smbprotocol.open import (
 )
 from smbprotocol.structure import DateTimeField
 
+from apps.storages.tests.fake_smb import search_matches
+
 DIRECTORY, ARCHIVE = 0x10, 0x20  # FILE_ATTRIBUTE_*
 
 
 def filetime() -> int:
     return int(time.time() * 10_000_000) + DateTimeField.EPOCH_FILETIME
+
+
+def listed(name: str, *, is_dir: bool = False, size: int = 0, modified: int | None = None,
+           index: int = 0) -> FileIdFullDirectoryInformation:
+    """An entry of a listing (QUERY_DIRECTORY's answer) as the server sends it, named `name` as it is."""
+    entry = FileIdFullDirectoryInformation()
+    entry["file_name"] = name.encode("utf-16-le")
+    entry["end_of_file"] = entry["allocation_size"] = size
+    entry["file_attributes"] = DIRECTORY if is_dir else ARCHIVE
+    for field in ("creation_time", "last_access_time", "last_write_time", "change_time"):
+        entry[field] = filetime() if modified is None else modified
+    entry["file_id"] = index
+    return entry
 
 
 @dataclasses.dataclass(frozen=True)
@@ -217,10 +243,18 @@ class Wire:
         self.logons: list[Logon] = []
         self.connections: list[Any] = []
         self.global_cache: dict[str, Any] = {}  # smbclient's own cache, for calls made without the driver's
+        self.pause = 0.0
+        self.stalled: set[str] = set()
+        self.stall_logons = False
+        self.sockets: list[socket.socket] = []
+        test.addCleanup(lambda: [sock.close() for sock in self.sockets])
         wire = self
 
         class Transport:
-            connected = True
+            def __init__(self):
+                self.connected = True
+                self._sock, self.server_end = socket.socketpair()  # smbprotocol's Tcp has its socket as _sock
+                wire.sockets += [self._sock, self.server_end]
 
         class Capabilities:
             def has_flag(self, flag):
@@ -258,6 +292,8 @@ class Wire:
                 connection = self.connection
                 wire.logons.append(Logon(connection.server_name, connection.port, self.username, self.password,
                                          connection.require_signing, bool(self.require_encryption)))
+                if wire.stall_logons:
+                    wire._hang(connection)
                 if self.password is None:
                     raise SMBAuthenticationError("Failed to authenticate with server: no password to log on with")
                 if self.username == "Guest":
@@ -293,6 +329,7 @@ class Wire:
                 messages = messages[1:]
             wire.requests.append(Request(fd.connection.server_name, fd.connection.port, fd.tree_connect.session.username,
                                          raw.name, raw._desired_access, tuple(type(m).__name__ for m in messages)))
+            wire._answer(fd.connection, fd.file_name)
             if opening or raw.closed:
                 node = wire.share.open(raw, refuse_execute=wire.refuse_execute)
             else:
@@ -304,6 +341,7 @@ class Wire:
 
         def readinto(raw, buffer):
             node = raw.fd._wire_node
+            wire._answer(raw.fd.connection, node.path)
             data = bytes(node.data[raw._offset:raw._offset + len(buffer)])
             buffer[:len(data)] = data
             raw._offset += len(data)
@@ -311,6 +349,7 @@ class Wire:
 
         def write(raw, buffer):
             node, data = raw.fd._wire_node, bytes(buffer)
+            wire._answer(raw.fd.connection, node.path)
             node.data[raw._offset:raw._offset + len(data)] = data
             raw._offset += len(data)
             raw.fd.end_of_file = max(raw.fd.end_of_file or 0, raw._offset)
@@ -319,14 +358,11 @@ class Wire:
 
         def query_directory(raw, pattern, info_class):
             for child in wire.share.children(raw.fd._wire_node):
-                entry = FileIdFullDirectoryInformation()
-                entry["file_name"] = child.path.rpartition("\\")[2].encode("utf-16-le")
-                entry["end_of_file"] = entry["allocation_size"] = len(child.data)
-                entry["file_attributes"] = DIRECTORY if child.is_dir else ARCHIVE
-                for field in ("creation_time", "last_access_time", "last_write_time", "change_time"):
-                    entry[field] = child.modified
-                entry["file_id"] = child.index
-                yield entry
+                name = child.path.rpartition("\\")[2]
+                if search_matches(name, pattern):
+                    wire._answer(raw.fd.connection, raw.fd._wire_node.path)
+                    yield listed(name, is_dir=child.is_dir, size=len(child.data), modified=child.modified,
+                                 index=child.index)
 
         def close(fd, get_attributes=False, send=True):
             if not send:
@@ -368,6 +404,20 @@ class Wire:
         if isinstance(message, SMB2IOCTLRequest):
             raise SMBOSError(NtStatus.STATUS_NOT_SUPPORTED, raw.name)  # no server-side copy here
         raise AssertionError(f"smb_wire doesn't send {type(message).__name__}")
+
+    def _answer(self, connection: Any, path: str) -> None:
+        """Before the server answers a request on `path`: `pause`, and no answer at all when it is stalled."""
+        if self.pause:
+            time.sleep(self.pause)
+        key = Share.key(path)
+        if any(key == Share.key(other) or key.startswith(Share.key(other) + "\\") for other in self.stalled):
+            self._hang(connection)
+
+    def _hang(self, connection: Any) -> None:
+        """A request the server never answers (the module's docstring)."""
+        select.select([connection.transport.server_end], [], [], 5)
+        connection.transport.connected = False
+        raise SMBConnectionClosed("SMB socket was closed, cannot send or receive any more data")
 
     def drop(self) -> None:
         """The server closed every connection (a restart, an idle reset): smbclient finds them closed."""

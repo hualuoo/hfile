@@ -9,28 +9,34 @@ from __future__ import annotations
 
 import io
 import os
+import select
 import socket
 import stat as stat_module
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from types import SimpleNamespace
+from unittest import mock
 
-from smbprotocol.exceptions import SMBLinkRedirectionError, SMBOSError, SMBResponseException
+import smbclient._io as smb_io
+from smbprotocol.connection import Connection
+from smbprotocol.exceptions import SMBException, SMBLinkRedirectionError, SMBOSError, SMBResponseException
 from smbprotocol.header import NtStatus, SMB2HeaderResponse
 
-from apps.storages.drivers.base import AuthError, BackendError, DriverError, NotFound
+from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, InvalidPath, NotFound
 from apps.storages.drivers.smb import SMBDriver
 from apps.storages.tests.contract import DriverContract, linux_server
-from apps.storages.tests.fake_smb import FakeSMB
-from apps.storages.tests.smb_wire import Wire
+from apps.storages.tests.fake_smb import FakeSMB, WindowsFakeSMB
+from apps.storages.tests.smb_wire import Wire, listed
 
 
-def driver_for(fake: FakeSMB, **config) -> SMBDriver:
-    cls = type("FakeSMBDriver", (SMBDriver,), {"client": fake})
-    settings = {"host": fake.host, "share": fake.share, "username": "alice", "password": "pw-alice", **config}
-    return cls({key: value for key, value in settings.items() if value is not None})
+def driver_for(fake: FakeSMB, *, settings: dict | None = None, **config) -> SMBDriver:
+    """A driver over `fake`; `settings`: class attributes to change (max_listing, ...)."""
+    cls = type("FakeSMBDriver", (SMBDriver,), {"client": fake, **(settings or {})})
+    values = {"host": fake.host, "share": fake.share, "username": "alice", "password": "pw-alice", **config}
+    return cls({key: value for key, value in values.items() if value is not None})
 
 
 class SMBContractTests(DriverContract, unittest.TestCase):
@@ -150,6 +156,61 @@ class SMBTests(unittest.TestCase):
             "Cannot resolve link targets that point to a local path", r"\\nas\public\Projects", r"D:\Projects")
         self.assertEqual(sorted(entry.name for entry in d.list("/")), ["photo.jpg", "report.docx"])
 
+    def test_a_link_is_deleted_not_what_it_leads_to(self):
+        root = self.fake.root
+        os.makedirs(os.path.join(root, "outside"))
+        with open(os.path.join(root, "outside", "keep.txt"), "wb") as f:
+            f.write(b"k")
+        os.makedirs(os.path.join(root, "d"))
+        os.symlink(os.path.join(root, "outside"), os.path.join(root, "d", "link"), target_is_directory=True)
+        os.symlink(os.path.join(root, "outside"), os.path.join(root, "link"), target_is_directory=True)
+        d = self.new_driver()
+        d.delete("/d")  # a folder with a link to a folder in it
+        d.delete("/link")  # a link to a folder
+        self.assertEqual(sorted(os.listdir(root)), ["outside"])
+        self.assertEqual(os.listdir(os.path.join(root, "outside")), ["keep.txt"])
+
+    def test_two_copies_to_one_new_name_at_once(self):
+        d = self.new_driver()
+        d.write("/a/same.txt", io.BytesIO(b"first"), 5)
+        d.write("/b/same.txt", io.BytesIO(b"second"), 6)
+        d.mkdir("/dst")
+        both = threading.Barrier(2, timeout=5)
+        copyfile = self.fake.shutil.copyfile
+
+        def copy_together(source, target, **kwargs):
+            both.wait()  # each found the name free
+            copyfile(source, target, **kwargs)
+
+        self.fake.shutil = SimpleNamespace(copyfile=copy_together)
+        outcomes = []
+
+        def copy(source):
+            try:
+                d.copy(source, "/dst")
+                outcomes.append("copied")
+            except AlreadyExists:
+                outcomes.append("taken")
+
+        copiers = [threading.Thread(target=copy, args=(source,)) for source in ("/a/same.txt", "/b/same.txt")]
+        for copier in copiers:
+            copier.start()
+        for copier in copiers:
+            copier.join(10)
+        self.assertEqual(sorted(outcomes), ["copied", "taken"])  # the second doesn't replace the first
+        self.assertEqual(os.listdir(os.path.join(self.fake.root, "dst")), ["same.txt"])
+        self.assertIn(d.open("/dst/same.txt").read(), (b"first", b"second"))
+
+    def test_a_listing_stops_at_max_listing(self):
+        d = driver_for(self.fake, settings={"max_listing": 3})
+        self.addCleanup(d.close)
+        for name in ("a", "b", "c"):
+            d.write(f"/{name}", io.BytesIO(b"x"), 1)
+        self.assertEqual(len(d.list("/")), 3)
+        d.write("/d", io.BytesIO(b"x"), 1)
+        with self.assertRaises(BackendError):
+            d.list("/")
+
     def test_an_ipv6_address(self):
         check = SMBDriver.validate_config
         for host in ("fd00::5", "[fd00::5]", "fe80::1%eth0"):
@@ -167,6 +228,61 @@ class SMBTests(unittest.TestCase):
         d.write("/a.txt", io.BytesIO(b"a"), 1)
         d.rename("/a.txt", "A.txt")
         self.assertEqual([e.name for e in d.list("/")], ["A.txt"])
+
+
+class WindowsNamesTests(unittest.TestCase):
+    """SMB lookups use the name returned by the directory listing."""
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        for name, data in (("docs/report.txt", b"report"), ("docs/open.txt", b"open"),
+                           ("a~b.txt", b"tilde")):
+            os.makedirs(os.path.dirname(os.path.join(self.root, name)), exist_ok=True)
+            with open(os.path.join(self.root, name), "wb") as f:
+                f.write(data)
+        self.fake = WindowsFakeSMB(self.root)
+        self.fake.short_names = {"REPORT~1.TXT": "report.txt"}
+        self.d = driver_for(self.fake)
+        self.addCleanup(self.d.close)
+
+    def tree(self) -> dict[str, bytes]:
+        found = {}
+        for folder, _folders, files in os.walk(self.root):
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(folder, name), self.root).replace(os.sep, "/")] = f.read()
+        return found
+
+    def test_stream_names_are_rejected_before_io(self):
+        with mock.patch.object(self.d, "_stat") as stat:
+            with self.assertRaises(NotFound):
+                self.d.stat("/docs/report.txt:metadata")
+        stat.assert_not_called()
+
+    def test_lookup_requires_the_listed_name(self):
+        with mock.patch.object(self.d, "_stat") as stat:
+            with self.assertRaises(NotFound):
+                self.d.stat("/docs/REPORT~1.TXT")
+        stat.assert_not_called()
+
+    def test_a_short_name_is_taken(self):
+        # As on Windows, where the new name would find the other file.
+        with self.assertRaises(AlreadyExists):
+            self.d.rename("/docs/open.txt", "REPORT~1.TXT")
+        self.assertEqual(self.tree()["docs/report.txt"], b"report")
+
+    def test_own_names_with_a_tilde(self):
+        self.assertEqual(self.d.stat("/a~b.txt").size, 5)
+        self.assertEqual(self.d.stat("/A~B.TXT").size, 5)  # case aside, as the share
+        self.assertEqual(self.d.open("/a~b.txt").read(), b"tilde")
+        self.assertIn("a~b.txt", [entry.name for entry in self.d.list("/")])
+        self.d.write("/new~1.txt", io.BytesIO(b"new"), 3)  # nothing goes by that name: it is the new file's own
+        self.d.mkdir("/x~1/y~2")
+        self.assertEqual(self.d.open("/new~1.txt").read(), b"new")
+        self.assertTrue(self.d.stat("/x~1/y~2").is_dir)
+        self.d.copy("/a~b.txt", "/x~1")
+        self.d.delete("/a~b.txt")
+        self.assertEqual(self.tree()["x~1/a~b.txt"], b"tilde")
 
 
 class WireTests(unittest.TestCase):
@@ -224,6 +340,82 @@ class WireTests(unittest.TestCase):
         self.assertEqual(sorted(entry.name for entry in d.list("/docs")), ["a.txt", "b.txt", "c.txt"])
         self.assertEqual({(c.server_name, c.port) for c in self.wire.connections}, {("nas", 4445)})
         self.assertEqual([request.path for request in self.wire.requests], [r"\\nas\public\docs"])  # the listing alone
+
+    def test_a_backslash_in_a_path(self):
+        driver = self.new_driver(base_path="/base")
+        with self.assertRaises(InvalidPath):
+            driver.stat(r"/albums\winter")
+        self.assertEqual(self.wire.requests, [])
+
+    def test_names_with_backslashes_a_server_lists(self):
+        self.wire.share.put(r"base\dir\keep.txt", b"k")
+        query = smb_io.SMBDirectoryIO.query_directory
+
+        def with_invalid_entry(raw, pattern, info_class):
+            yield from query(raw, pattern, info_class)
+            yield listed(r"notes\invalid.txt")
+
+        self.enterContext(mock.patch.object(smb_io.SMBDirectoryIO, "query_directory", with_invalid_entry))
+        driver = self.new_driver(base_path="/base")
+        self.assertEqual([entry.name for entry in driver.list("/dir")], ["keep.txt"])
+
+    def test_a_folder_nested_too_deep(self):
+        # A thousand levels (made by another program, or by moving folders into folders here): deleting and copying
+        # it stop with a DriverError, not a RecursionError (a 500 at the site).
+        self.wire.share.put("deep\\" + "\\".join(["d"] * 1000) + "\\x.txt", b"x")
+        self.wire.share.put("target")
+        d = self.new_driver()
+        with self.assertRaises(DriverError):
+            d.copy("/deep", "/target")
+        self.assertEqual(self.wire.share.children(self.wire.share.get("target")), [])  # what was copied is gone
+        with self.assertRaises(DriverError):
+            d.delete("/deep")
+
+    def test_a_copy_that_fails_halfway(self):
+        # smb_wire has no server-side copy, so smbclient copies through reads and writes; the connection drops
+        # halfway through a file. Nothing is left under the copy's name, where it would look copied (and a second
+        # try would find the name taken), nor under the temporary one.
+        self.wire.share.put("src\\a.txt", b"a")
+        self.wire.share.put("src\\big.bin", b"x" * (3 * 1024 * 1024))
+        self.wire.share.put("dst")
+        reads = []
+        current = smb_io.SMBRawIO.readinto  # the Wire's
+
+        def readinto(raw, buffer):
+            if raw.fd._wire_node.path.casefold() == "src\\big.bin":
+                reads.append(len(buffer))
+                if len(reads) % 2 == 0:
+                    raise OSError("the connection dropped")
+            return current(raw, buffer)
+
+        self.enterContext(mock.patch.object(smb_io.SMBRawIO, "readinto", readinto))
+        d = self.new_driver()
+        for source in ("/src/big.bin", "/src"):
+            with self.subTest(source), self.assertRaises(DriverError):
+                d.copy(source, "/dst")
+            self.assertEqual(self.wire.share.children(self.wire.share.get("dst")), [])
+
+    def test_a_listing_that_never_ends(self):
+        # A broken or hostile server that lists on and on: the driver stops at max_listing entries, and closes the
+        # folder's handle.
+        self.wire.share.put("docs")
+        closed = []
+
+        def query_directory(raw, pattern, info_class):
+            try:
+                for number in range(10 * 500):  # "never" ends: a driver that reads on fails here, not by the memory
+                    yield listed(f"{number}.txt")
+                raise AssertionError("the driver read the listing on past max_listing")
+            finally:
+                closed.append(raw.name)
+
+        self.enterContext(mock.patch.object(smb_io.SMBDirectoryIO, "query_directory", query_directory))
+        d = type("Small", (SMBDriver,), {"max_listing": 500})({"host": "nas", "share": "public", "username": "alice",
+                                                                "password": "pw"})
+        self.addCleanup(d.close)
+        with self.assertRaises(BackendError):
+            d.list("/docs")
+        self.assertEqual(closed, [r"\\nas\public\docs"])
 
 
 class ErrorTests(unittest.TestCase):
@@ -356,6 +548,126 @@ class StalledServerTests(unittest.TestCase):
             caller.join(max(0.0, deadline - time.monotonic()))
         self.assertEqual(len(ended), 3, "requests still waiting for the server")
         self.assertLess(max(ended.values()), 2 * timeout + 0.5)
+
+
+class HungServerTests(unittest.TestCase):
+    """A server that stops answering once connected (smb_wire's stalled): each call has call_timeout, here a quarter
+    of a second, after which the driver shuts its connection down; the next call connects again. A download, an
+    upload or a listing that keeps coming has it for each read, write or part, not for the whole."""
+
+    timeout = 0.25
+
+    def setUp(self):
+        self.wire = Wire(self)
+
+    def new_driver(self, **settings):
+        driver = type("Quick", (SMBDriver,), {"call_timeout": self.timeout, **settings})(
+            {"host": "nas", "share": "public", "username": "alice", "password": "pw"})
+        self.addCleanup(driver.close)
+        return driver
+
+    def assertQuick(self, started):
+        self.assertLess(time.monotonic() - started, 4 * self.timeout + 1)  # the server's 5 seconds otherwise
+
+    def test_a_request_the_server_never_answers(self):
+        self.wire.share.put("slow.txt", b"s")
+        self.wire.share.put("fine.txt", b"f")
+        d = self.new_driver()
+        d.stat("/fine.txt")
+        self.wire.stalled.add("slow.txt")
+        started = time.monotonic()
+        with self.assertRaises(BackendError):
+            d.stat("/slow.txt")
+        self.assertQuick(started)
+        self.assertEqual(d.stat("/fine.txt").size, 1)  # over a new connection
+        self.assertEqual(len(self.wire.logons), 2)
+
+    def test_logging_on_to_a_server_that_never_answers(self):
+        self.wire.stall_logons = True
+        d = self.new_driver()
+        started = time.monotonic()
+        with self.assertRaises(BackendError):
+            d.stat("/")
+        self.assertQuick(started)
+        with self.assertRaises(BackendError):  # remembered for failure_ttl seconds: at once
+            d.stat("/")
+        self.assertEqual(len(self.wire.logons), 1)
+
+    def test_a_download_that_stops(self):
+        self.wire.share.put("movie.mp4", bytes(3 * 1024 * 1024))
+        d = self.new_driver()
+        stream = d.open("/movie.mp4")
+        self.addCleanup(stream.close)
+        chunks = iter(stream)
+        self.assertEqual(len(next(chunks)), 1024 * 1024)
+        self.wire.stalled.add("movie.mp4")
+        started = time.monotonic()
+        with self.assertRaises(BackendError):
+            next(chunks)
+        self.assertQuick(started)
+
+    def test_an_upload_that_stops(self):
+        self.wire.share.put("up")
+        wire = self.wire
+
+        class Hanging(io.BytesIO):  # the server hangs once the first piece was sent
+            def read(self, size=-1):
+                if self.tell():
+                    wire.stalled.add("up")
+                return super().read(size)
+
+        d = self.new_driver()
+        started = time.monotonic()
+        with self.assertRaises(BackendError):
+            d.write("/up/big.bin", Hanging(bytes(3 * 1024 * 1024)), 3 * 1024 * 1024)
+        self.assertQuick(started)
+
+    def test_what_keeps_coming_is_not_cut_off(self):
+        self.wire.share.put("movie.mp4", bytes(3 * 1024 * 1024))
+        for number in range(50):
+            self.wire.share.put(f"many\\{number}.txt", b"")
+        d = self.new_driver(listing_batch=10)
+        self.wire.pause = 0.1  # each answer: the reads and writes of a megabyte take longer than call_timeout in all
+        self.assertEqual(len(d.open("/movie.mp4").read()), 3 * 1024 * 1024)
+        d.write("/copy.mp4", io.BytesIO(bytes(3 * 1024 * 1024)), 3 * 1024 * 1024)
+        self.assertEqual(len(self.wire.share.get("copy.mp4").data), 3 * 1024 * 1024)
+        self.wire.pause = 0.01  # each entry: 10 of them a part
+        self.assertEqual(len(d.list("/many")), 50)
+        self.assertEqual(len(self.wire.logons), 1)
+
+
+class CutOffTests(unittest.TestCase):
+    """The driver's cut over smbprotocol's own connection (its Tcp socket and worker thread), which smb_wire stands
+    in for: a request waiting for an answer the server never sends ends at once, and the connection is closed."""
+
+    def test_a_request_waiting_on_smbprotocol(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        connection = Connection(uuid.uuid4(), "127.0.0.1", listener.getsockname()[1], require_signing=False)
+        failed = []
+
+        def connect():
+            try:
+                connection.connect(timeout=None)  # its negotiate request waits for an answer without end
+            except Exception as error:  # noqa: BLE001
+                failed.append(error)
+
+        waiting = threading.Thread(target=connect, daemon=True)
+        waiting.start()
+        server, _address = listener.accept()  # connected, and never answers
+        self.addCleanup(server.close)
+        self.assertTrue(select.select([server], [], [], 5)[0])  # the request is sent
+        d = SMBDriver({"host": "127.0.0.1", "share": "public", "username": "alice", "password": "pw"})
+        self.addCleanup(d.close)
+        d._connection_cache["127.0.0.1:445"] = connection
+        d._cut_off([])
+        waiting.join(5)
+        self.assertFalse(waiting.is_alive())
+        self.assertEqual([type(error) for error in failed], [type(failed[0])])
+        self.assertIsInstance(failed[0], SMBException)
+        self.assertFalse(connection.transport.connected)  # so the next call connects again (_logged_on())
 
 
 if __name__ == "__main__":

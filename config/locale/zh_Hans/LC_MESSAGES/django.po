@@ -8217,7 +8217,7 @@ msgid "the web server"
 msgstr "网页服务器"
 
 #: apps/storages/drivers/autoindex.py apps/storages/drivers/azure_blob.py
-#: apps/storages/drivers/s3.py
+#: apps/storages/drivers/s3.py apps/storages/drivers/smb.py
 #, python-format
 msgid ""
 "The storage didn't finish answering in %(seconds)s second. Please try again "
@@ -10515,7 +10515,7 @@ msgid "The name has characters %(encoding)s can't represent."
 msgstr "名字里有 %(encoding)s 编码表示不了的字符。"
 
 #: apps/storages/drivers/_cloud.py apps/storages/drivers/ftp.py
-#: apps/storages/drivers/webdav.py
+#: apps/storages/drivers/smb.py apps/storages/drivers/webdav.py
 msgid "This folder's listing is too large."
 msgstr "这个文件夹的列表太大了。"
 
@@ -11542,7 +11542,7 @@ msgid ""
 "another disk."
 msgstr "这台服务器是 Windows，符号链接和目录联接不能移动到另一个磁盘。"
 
-#: apps/storages/drivers/local.py
+#: apps/storages/drivers/local.py apps/storages/drivers/smb.py
 #, python-format
 msgid ""
 "The folders are nested too deep (over %(limit)s level); only part was "
@@ -11639,7 +11639,7 @@ msgid ""
 "the storage source's settings."
 msgstr "存储的文件夹不存在了，请管理员检查存储源的设置。"
 
-#: apps/storages/drivers/local.py
+#: apps/storages/drivers/local.py apps/storages/drivers/smb.py
 #, python-format
 msgid "The folders are nested too deep (over %(limit)s level)."
 msgid_plural "The folders are nested too deep (over %(limit)s levels)."
@@ -14081,6 +14081,10 @@ msgid ""
 "The server's guest account can't encrypt: please fill in a username, or turn "
 "this off."
 msgstr "服务器的来宾账号不能加密：请填写用户名，或者关掉这一项。"
+
+#: apps/storages/drivers/smb.py
+msgid "Names in SMB storage can't contain \\."
+msgstr "SMB 存储的名字里不能有 \\。"
 
 #: apps/storages/drivers/smb.py
 msgid "The SMB server refused the username or password."

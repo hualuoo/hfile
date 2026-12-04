@@ -6,7 +6,8 @@ Paths
     \\\\host\\share\\base\\a\\b. `host` is a name or an IP address; an IPv6 address may be written in brackets,
     which are left out when connecting. A listing is what the server listed (smbclient's smb_info), each entry not
     asked about again; a link is followed as any path is, and one smbclient can't follow (to a local path of the
-    server, or to another share) is left out.
+    server, or to another share) is left out. A folder's listing stops at max_listing entries (BackendError), so
+    that a server that never ends one can't fill the memory.
 
 Login
     With `username` (DOMAIN\\user, or user@domain, for a domain account) and `password`, by NTLM or Kerberos
@@ -21,14 +22,25 @@ Connections
     connect again by itself with its own defaults (signing required, no encryption, a guest's empty password taken
     for none), and every call gets the same settings for that. Connecting has connect_timeout seconds; a failed
     connection is remembered for failure_ttl seconds, during which requests fail at once instead of each waiting for
-    the server. Once connected, smbprotocol waits for answers until its keep-alives fail (about 20 minutes).
+    the server. Once connected, smbprotocol waits for an answer until its keep-alives fail (about 20 minutes), so a
+    NAS that hangs would hold every request that long: each call has call_timeout seconds (60, as Windows' own client
+    waits, SessTimeout), after which a watchdog shuts this instance's connection down (_cut_off()). That call and
+    whatever else waits on the connection fail (BackendError), and the next call connects again. A listing has
+    call_timeout for each listing_batch entries, a download and an upload for each read and write, however long
+    they take in all; a copy of a file, which the server makes itself, has no limit (a large one takes long).
 
 Changes
     Copies of files are made by the server itself (SMB's server-side copy, when the server has it). A folder is
     copied by walking it, making its folders and copying its files so; not with smbclient's copytree, which asks
     for each folder's times without the storage's settings. Times aren't kept, as with a single file, and links to
-    folders are left out, as they may lead back up. Renames and moves are SMB's rename, through rename_information()
-    below. Shares ignore case, so a folder can't be moved or copied into itself in any spelling.
+    folders (any reparse point: a symbolic link, a junction) are left out, as they may lead back up. A folder is
+    deleted by walking it too, not with smbclient's rmtree, a link in it deleted itself, not what it leads to. Both
+    walks go from a stack, MAX_DEPTH levels down at most, as on the local storage: recursion hit Python's limit a
+    thousand folders down. A copy, of a file or of a folder, is made under a hidden temporary name in the target's
+    folder, then renamed to its own name by a rename that doesn't replace, as on the local storage: one that fails
+    halfway leaves nothing under that name (the temporary one is deleted), and of two copies to one new name at
+    once the second finds it taken. Renames and moves are SMB's rename, through rename_information() below. Shares
+    ignore case, so a folder can't be moved or copied into itself in any spelling.
 
 Downloads
     open() lets others read, write and delete the file meanwhile, as a local disk does: a long download doesn't
@@ -40,24 +52,29 @@ Uploads
     elsewhere can't be replaced (MS-FSCC: "the target file was open and ReplaceIfExists is nonzero").
 
 Names
-    Names can't have \\ : * ? " < > | in them (Windows' rules, which most shares follow; Samba refuses those
-    characters too unless told otherwise).
+    Backslashes are invalid inside a path component. Entries with embedded separators are omitted when listing
+    a directory. Only canonical entry names are supported. NTFS stream names and system-generated short names
+    are rejected. Shares with administrator-defined aliases should also enforce permissions through server ACLs.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import ipaddress
+import itertools
 import logging
 import re
 import secrets
+import socket
 import stat as stat_module
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, BinaryIO, ClassVar
 
-from django.utils.translation import gettext, gettext_lazy
+from django.utils.translation import gettext, gettext_lazy, ngettext
 
 from . import http, paths
 from ._cloud import as_int, parse_time, usable_name
@@ -76,10 +93,14 @@ from .base import (
 )
 
 CHUNK = 1024 * 1024
+MAX_DEPTH = 256  # folders below a folder that is deleted or copied, as the local storage's
+TEMP_PREFIX = ".hfile-upload-"  # an upload or a copy is made under such a hidden name first, see Uploads and Changes
 # NT statuses of something that isn't there: STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 # STATUS_NO_SUCH_FILE, STATUS_NOT_FOUND, STATUS_DELETE_PENDING (deleted, until the last handle closes).
 _MISSING = frozenset({0xC0000034, 0xC000003A, 0xC000000F, 0xC0000225, 0xC0000056})
 FILE_ATTRIBUTE_DIRECTORY = 0x10
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+IO_REPARSE_TAG_SYMLINK = 0xA000000C  # a listing gives a reparse point's tag in ea_size (MS-FSCC)
 # Logons a server refuses for the state of the account (NT statuses, MS-ERREF), and why.
 _LOGON_REFUSED = {
     0xC0000071: gettext_lazy("its password has expired"),  # STATUS_PASSWORD_EXPIRED
@@ -108,6 +129,22 @@ def _status_text(status: int) -> str:
 
     name = next((key for key, value in vars(NtStatus).items() if key.startswith("STATUS_") and value == status), None)
     return f"{name}, 0x{status:08X}" if name else f"0x{status:08X}"
+
+
+def _symlink(info: Any) -> bool:
+    """Whether a listed entry (its smb_info) is a symbolic link, as smbclient's SMBDirEntry.is_symlink() says."""
+    return bool(info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) and info.ea_size == IO_REPARSE_TAG_SYMLINK
+
+
+def _fold(name: str) -> str:
+    """A name as a share that ignores case compares it (and the site's rules, rules.canonical()): NFC, case folded."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _walked(attributes: int) -> bool:
+    """Whether a folder with these file attributes is walked into when deleted or copied: not when it is a link
+    (any reparse point: a symbolic link, a junction), which may lead out of it, or back up."""
+    return bool(attributes & FILE_ATTRIBUTE_DIRECTORY) and not attributes & FILE_ATTRIBUTE_REPARSE_POINT
 
 
 def _server(value: str) -> str | None:
@@ -192,6 +229,13 @@ class SMBDriver(StorageDriver):
     # remembered, so that the requests waiting for it fail at once instead of each trying again.
     connect_timeout: ClassVar[float] = http.CONNECT_TIMEOUT
     failure_ttl: ClassVar[float] = 10.0
+    # Seconds a call may wait for the server, as Windows' own SMB client waits for an answer (SessTimeout); and the
+    # entries of a listing read in one call, which a long listing that keeps coming gets for each part.
+    call_timeout: ClassVar[float] = 60.0
+    listing_batch: ClassVar[int] = 1000
+    # Entries of one folder's listing at most, as the cloud drivers' (10,000 pages of 100): one takes about 0.7 KB
+    # while its folder is read, so a listing the server never ends stops at about 0.7 GB.
+    max_listing: ClassVar[int] = 1_000_000
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
         super().__init__(config, on_update=on_update)
@@ -220,8 +264,8 @@ class SMBDriver(StorageDriver):
 
     def close(self) -> None:
         try:
-            self._smb.reset_connection_cache(fail_on_error=False, connection_cache=self._connection_cache)
-        except Exception:  # noqa: BLE001 - closing a connection that is gone already
+            self._call(self._smb.reset_connection_cache, fail_on_error=False, connection_cache=self._connection_cache)
+        except Exception:  # noqa: BLE001 - closing a connection that is gone already, or a server that doesn't answer
             pass
 
     # -- the admin form
@@ -246,6 +290,13 @@ class SMBDriver(StorageDriver):
     # -- the share
 
     def _unc(self, path: str) -> str:
+        """The UNC path of the storage path `path`; InvalidPath for a name with \\ in it, NotFound for one with ":"
+        (Names above)."""
+        for part in paths.segments(path):
+            if "\\" in part:
+                raise InvalidPath(gettext("Names in SMB storage can't contain \\."))
+            if ":" in part:
+                raise NotFound()  # NTFS stream names are not directory entries
         inner = paths.rebase(path, self._base)
         tail = "\\".join(paths.segments(inner))
         return f"\\\\{self._host}\\{self._share}" + (f"\\{tail}" if tail else "")
@@ -273,13 +324,45 @@ class SMBDriver(StorageDriver):
         return (connection is not None and connection.transport.connected
                 and any(session.username == self._login["username"] for session in connection.session_table.values()))
 
-    def _call(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def _call(self, function: Callable[..., Any], *args: Any, limited: bool = True, **kwargs: Any) -> Any:
+        """function(*args, **kwargs), which asks smbclient something, its errors as the storage's (_error()), in
+        call_timeout seconds at most unless `limited` is False: smbprotocol waits for an answer until its keep-alives
+        fail (about 20 minutes, a NAS that hangs once connected), so a watchdog then cuts this instance's connections
+        off (_cut_off()), which ends the call (BackendError) and whatever else waits on them; the next call connects
+        again."""
+        connections = list(self._connection_cache.values())  # close() takes them out of the cache first
+        cut = threading.Event()
+
+        def cut_off() -> None:
+            cut.set()
+            self._cut_off(connections)
+
+        watchdog = threading.Timer(self.call_timeout, cut_off) if limited else None
+        if watchdog is not None:
+            watchdog.daemon = True
+            watchdog.start()
         try:
             return function(*args, **kwargs)
         except DriverError:
             raise
         except Exception as error:  # noqa: BLE001 - mapped to the storage's errors, or BackendError
+            if cut.is_set():
+                raise BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.", "The storage didn't finish answering in %(seconds)s seconds. Please try again later.", int(self.call_timeout)) % {"seconds": format(self.call_timeout, "g")}) from None
             raise self._error(error) from None
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+
+    def _cut_off(self, connections: list[Any]) -> None:
+        """Shut down the sockets of `connections` and of the connections in the cache now: smbprotocol's worker thread
+        then finds its connection closed and wakes every request waiting for an answer on it, which fail, and the
+        next call opens a new one (_logged_on()). The socket is smbprotocol's Tcp._sock, shut down without the lock
+        that Tcp.close() takes first, which a send held up by a server that reads no more keeps."""
+        for connection in [*connections, *self._connection_cache.values()]:
+            sock = getattr(getattr(connection, "transport", None), "_sock", None)
+            if sock is not None:
+                with contextlib.suppress(OSError):  # closed already
+                    sock.shutdown(socket.SHUT_RDWR)
 
     def _error(self, error: Exception) -> DriverError:
         from smbprotocol import exceptions as smb_errors  # noqa: PLC0415
@@ -352,6 +435,52 @@ class SMBDriver(StorageDriver):
         except NotFound:
             return None
 
+    def _scan(self, folder: str, kwargs: dict[str, Any], pattern: str = "*", *, every: bool = False) -> list[Any]:
+        """What the server lists in `folder` (a UNC path) that matches `pattern` (a search pattern: * and ? are
+        wildcards): each entry's smb_info (smbclient's SMBDirEntryInformation, the name in file_name as the server
+        sent it), not the SMBDirEntry, which holds an SMBRawIO (and whose name is what follows the last \\ in it).
+        Only names a storage path can have, unless `every`: not "." or "..", nor what usable_name() refuses, nor one
+        with \\ or ":" in it (Names above). scandir() asks the server as it is iterated, so errors come then; it is
+        read listing_batch entries a call, each part in call_timeout. BackendError past max_listing entries: a server
+        that never ends a listing would fill the memory."""
+        listing = self._call(self._smb.scandir, folder, search_pattern=pattern, **kwargs)
+        found, read = [], 0
+        try:
+            while True:
+                batch = self._call(lambda: list(itertools.islice(listing, self.listing_batch)))
+                for item in batch:
+                    read += 1
+                    if read > self.max_listing:
+                        raise BackendError(gettext("This folder's listing is too large."))
+                    name = item.smb_info.file_name
+                    usable = name not in (".", "..") and usable_name(name) and "\\" not in name and ":" not in name
+                    if usable or every:
+                        found.append(item.smb_info)
+                if len(batch) < self.listing_batch:
+                    return found
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._call(listing.close)  # the folder's handle, when the listing stopped before its end
+            raise
+
+    def _own_names(self, path: str) -> None:
+        """NotFound when a name in `path` finds an entry by another name than its own (Names above): one with ":"
+        (_unc()), or an 8.3 short name. For each name with a "~", its folder is searched for it: the server must list
+        the entry by that name (case aside), not by a long one the short name was made for. A folder that isn't
+        there has nothing in it by any name, so the names below it are new ones."""
+        self._unc(path)
+        names = paths.segments(path)
+        kwargs = self._kwargs() if any("~" in name for name in names) else {}
+        for at, name in enumerate(names):
+            if "~" not in name:
+                continue
+            try:
+                listed = self._scan(self._unc("/" + "/".join(names[:at])), kwargs, name, every=True)
+            except (NotFound, NotADirectory):
+                return
+            if listed and not any(_fold(info.file_name) == _fold(name) for info in listed):
+                raise NotFound()
+
     @staticmethod
     def _entry(path: str, info: Any) -> Entry:
         is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -371,24 +500,22 @@ class SMBDriver(StorageDriver):
     # -- files
 
     def list(self, path: str) -> list[Entry]:
+        self._own_names(path)
         kwargs = self._kwargs()
         try:
-            # scandir() asks the server as it is iterated: errors come then.
-            found = self._call(lambda: list(self._smb.scandir(self._unc(path), **kwargs)))
+            found = self._scan(self._unc(path), kwargs)
         except NotFound:
             info = self._exists(path)
             if info is not None and not stat_module.S_ISDIR(info.st_mode):
                 raise NotADirectory() from None
             raise
         entries = []
-        for item in found:
-            if item.name in (".", "..") or not usable_name(item.name):
-                continue
-            child = paths.join(path, item.name)
-            if not self._call(item.is_symlink):
+        for info in found:
+            child = paths.join(path, info.file_name)
+            if not _symlink(info):
                 # What the listing said: SMBDirEntry.stat() would ask the server again, with the connection cache
                 # only (port 445, no username or password).
-                entries.append(self._listed(child, item.smb_info))
+                entries.append(self._listed(child, info))
                 continue
             try:  # a link is followed as any path is
                 entries.append(self._entry(child, self._stat(child)))
@@ -399,6 +526,7 @@ class SMBDriver(StorageDriver):
         return entries
 
     def stat(self, path: str) -> Entry:
+        self._own_names(path)
         info = self._stat(path)
         if path == paths.ROOT:
             if not stat_module.S_ISDIR(info.st_mode):
@@ -407,6 +535,7 @@ class SMBDriver(StorageDriver):
         return self._entry(path, info)
 
     def open(self, path: str, offset: int = 0, length: int | None = None) -> ReadStream:
+        self._own_names(path)
         info = self._stat(path)
         if stat_module.S_ISDIR(info.st_mode):
             raise NotFound()
@@ -427,7 +556,8 @@ class SMBDriver(StorageDriver):
 
         size = total - offset if length is None else length
         return ReadStream(chunks(), size=size, total=total, offset=offset,
-                          modified=parse_time(int(info.st_mtime)) if info.st_mtime else None, close=handle.close)
+                          modified=parse_time(int(info.st_mtime)) if info.st_mtime else None,
+                          close=lambda: self._call(handle.close))
 
     def _make_folders(self, path: str) -> None:
         """The folder at `path` and the missing ones above it; NotADirectory when a file is in the way."""
@@ -444,25 +574,28 @@ class SMBDriver(StorageDriver):
 
     def _replace(self, temporary: str, path: str, kwargs: dict[str, Any]) -> None:
         """The uploaded `temporary` file put in place of `path`."""
-        try:
-            self._rename_information(self._unc(temporary), self._unc(path), replace=True, **kwargs)
-        except DriverError:
-            raise
-        except Exception as error:  # noqa: BLE001 - mapped below
-            if getattr(error, "ntstatus", None) == 0xC0000022:  # STATUS_ACCESS_DENIED: also a target open elsewhere
-                raise DriverError(gettext("%(name)s couldn't be replaced: the file may be open in another program, or "
-                                          "this account may not change it.") % {"name": paths.name(path)}) from None
-            raise self._error(error) from None
+        def replace() -> None:
+            try:
+                self._rename_information(self._unc(temporary), self._unc(path), replace=True, **kwargs)
+            except Exception as error:
+                if getattr(error, "ntstatus", None) == 0xC0000022:  # STATUS_ACCESS_DENIED: also a target open elsewhere
+                    message = gettext("%(name)s couldn't be replaced: the file may be open in another program, or "
+                                      "this account may not change it.") % {"name": paths.name(path)}
+                    raise DriverError(message) from None
+                raise
+
+        self._call(replace)
 
     def write(self, path: str, data: BinaryIO, size: int) -> None:
         if path == paths.ROOT:
             raise AlreadyExists()
+        self._own_names(path)  # a short name would find another file, and replace it
         existing = self._exists(path)
         if existing is not None and stat_module.S_ISDIR(existing.st_mode):
             raise AlreadyExists()
         parent = paths.parent(path)
         self._make_folders(parent)
-        temporary = paths.join(parent, f".hfile-upload-{secrets.token_hex(8)}")
+        temporary = paths.join(parent, TEMP_PREFIX + secrets.token_hex(8))
         kwargs = self._kwargs()
         handle = self._call(self._smb.open_file, self._unc(temporary), mode="wb", **kwargs)
         try:
@@ -476,7 +609,7 @@ class SMBDriver(StorageDriver):
                     left -= min(len(piece), left)
             except BaseException:
                 try:
-                    handle.close()  # sends what the writer still holds, in vain: the first error is the one to tell
+                    self._call(handle.close)  # what the writer still holds, in vain: the first error is the one to tell
                 except Exception:  # noqa: BLE001
                     pass
                 raise
@@ -484,34 +617,65 @@ class SMBDriver(StorageDriver):
             self._replace(temporary, path, kwargs)
         except BaseException:
             try:
-                self._smb.remove(self._unc(temporary), **kwargs)
+                self._call(self._smb.remove, self._unc(temporary), **kwargs)
             except Exception:  # noqa: BLE001 - it may not be there
                 pass
             raise
 
     def mkdir(self, path: str) -> None:
+        self._own_names(path)
         if path == paths.ROOT or self._exists(path) is not None:
             raise AlreadyExists()
         self._make_folders(path)
 
+    def _remove(self, path: str, attributes: int, kwargs: dict[str, Any]) -> None:
+        """Delete what is at `path` (a UNC path), which has the file `attributes`: a file; a link (_walked()) itself,
+        not what it leads to, as smbclient's rmdir() and remove() open it; a folder with everything in it, walked
+        from a stack, not by smbclient's rmtree, which recurses: a folder nested a thousand deep (made by another
+        program, or by moving folders into folders here) hit Python's limit. MAX_DEPTH levels below `path` at most,
+        as on the local storage. The files of a folder go first, then the folders in it, then it."""
+        def unlink(entry: str, flags: int) -> None:  # a file, or a link
+            self._call(self._smb.rmdir if flags & FILE_ATTRIBUTE_DIRECTORY else self._smb.remove, entry, **kwargs)
+
+        if not _walked(attributes):
+            unlink(path, attributes)
+            return
+        todo: list[tuple[bool, str, int]] = [(False, path, 1)]  # (emptied already, the folder, its level)
+        while todo:
+            emptied, folder, level = todo.pop()
+            if emptied:
+                self._call(self._smb.rmdir, folder, **kwargs)
+                continue
+            if level > MAX_DEPTH:
+                raise DriverError(ngettext("The folders are nested too deep (over %(limit)s level); only "
+                                           "part was deleted, so please delete the deeper part on the server.", "The folders are nested too deep (over %(limit)s levels); only part was deleted, so please delete the deeper part on the server.", MAX_DEPTH) % {"limit": MAX_DEPTH})
+            todo.append((True, folder, level))
+            for info in self._scan(folder, kwargs):
+                inner = f"{folder}\\{info.file_name}"
+                if _walked(info.file_attributes):
+                    todo.append((False, inner, level + 1))
+                else:
+                    unlink(inner, info.file_attributes)
+
     def delete(self, path: str) -> None:
         if path == paths.ROOT:
             raise DriverError(gettext("The storage source's root folder can't be deleted."))
-        info = self._stat(path)
+        self._own_names(path)
         kwargs = self._kwargs()
-        if stat_module.S_ISDIR(info.st_mode):
-            self._call(self._smb.shutil.rmtree, self._unc(path), **kwargs)
-        else:
-            self._call(self._smb.remove, self._unc(path), **kwargs)
+        unc = self._unc(path)
+        # The entry itself, a link not followed: st_file_attributes says whether it is one.
+        self._remove(unc, self._call(self._smb.stat, unc, follow_symlinks=False, **kwargs).st_file_attributes, kwargs)
 
     def rename(self, path: str, new_name: str) -> None:
         if path == paths.ROOT:
             raise DriverError(gettext("The storage source's root folder can't be renamed."))
+        self._own_names(path)
         self._stat(path)
         if new_name == paths.name(path):
             return
         target = paths.join(paths.parent(path), new_name)
-        # A share that ignores case finds the file itself under its new spelling: that rename is allowed.
+        # A share that ignores case finds the file itself under its new spelling: that rename is allowed. (Another
+        # entry's short name finds that entry: the name is taken.)
         if self._exists(target) is not None and new_name.casefold() != paths.name(path).casefold():
             raise AlreadyExists()
         self._call(self._rename_information, self._unc(path), self._unc(target), replace=False, **self._kwargs())
@@ -532,6 +696,8 @@ class SMBDriver(StorageDriver):
         return target
 
     def move(self, path: str, folder: str) -> None:
+        self._own_names(path)
+        self._own_names(folder)
         if path != paths.ROOT and paths.parent(path) == folder:
             self._stat(path)
             return  # already there
@@ -541,23 +707,42 @@ class SMBDriver(StorageDriver):
     def _copy_tree(self, source: str, target: str, kwargs: dict[str, Any]) -> None:
         """The folder `source` copied to `target` (UNC paths), each file by the server's own copy. Not smbclient's
         copytree, which asks for each folder's times without the storage's credentials (copystat). Times aren't kept,
-        as with a single file; a link to a folder is left out, as it may lead back up."""
-        self._call(self._smb.mkdir, target, **kwargs)
-        for item in self._call(lambda: list(self._smb.scandir(source, **kwargs))):
-            if item.name in (".", ".."):
-                continue
-            inner_source, inner_target = f"{source}\\{item.name}", f"{target}\\{item.name}"
-            if not item.smb_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY:
-                self._call(self._smb.shutil.copyfile, inner_source, inner_target, **kwargs)
-            elif self._call(item.is_symlink):
-                self.log.info("SMB %s: the link %s isn't copied", self._host, inner_source)
-            else:
-                self._copy_tree(inner_source, inner_target, kwargs)
+        as with a single file; a link to a folder (_walked()) is left out, as it may lead back up. Folders are walked
+        from a stack, MAX_DEPTH levels at most, as in _remove()."""
+        todo = [(source, target, 1)]  # (a folder, its copy, its level)
+        while todo:
+            folder, copy, level = todo.pop()
+            if level > MAX_DEPTH:
+                raise DriverError(ngettext("The folders are nested too deep (over %(limit)s level).", "The folders are nested too deep (over %(limit)s levels).", MAX_DEPTH) % {"limit": MAX_DEPTH})
+            self._call(self._smb.mkdir, copy, **kwargs)
+            for info in self._scan(folder, kwargs):
+                inner_source, inner_target = f"{folder}\\{info.file_name}", f"{copy}\\{info.file_name}"
+                if not info.file_attributes & FILE_ATTRIBUTE_DIRECTORY:
+                    self._call(self._smb.shutil.copyfile, inner_source, inner_target, limited=False, **kwargs)
+                elif not _walked(info.file_attributes):
+                    self.log.info("SMB %s: the link %s isn't copied", self._host, inner_source)
+                else:
+                    todo.append((inner_source, inner_target, level + 1))
 
     def copy(self, path: str, folder: str) -> None:
+        self._own_names(path)
+        self._own_names(folder)
         target = self._target(path, folder, copy=True)
         kwargs = self._kwargs()
-        if stat_module.S_ISDIR(self._stat(path).st_mode):
-            self._copy_tree(self._unc(path), self._unc(target), kwargs)
-        else:
-            self._call(self._smb.shutil.copyfile, self._unc(path), self._unc(target), **kwargs)
+        is_dir = stat_module.S_ISDIR(self._stat(path).st_mode)
+        # Made under a hidden name in the target's folder first, then renamed to its own without replacing (Changes
+        # above): smbclient's copyfile writes straight to the name it is given, and replaces what is there.
+        temporary = self._unc(paths.join(folder, TEMP_PREFIX + secrets.token_hex(8)))
+        try:
+            if is_dir:
+                self._copy_tree(self._unc(path), temporary, kwargs)
+            else:
+                # The server copies it as long as the file takes: not limited (Connections above).
+                self._call(self._smb.shutil.copyfile, self._unc(path), temporary, limited=False, **kwargs)
+            self._call(self._rename_information, temporary, self._unc(target), replace=False, **kwargs)
+        except BaseException:
+            try:
+                self._remove(temporary, FILE_ATTRIBUTE_DIRECTORY if is_dir else 0, kwargs)
+            except Exception:  # noqa: BLE001 - it may not be there, or the server not answer: the first error tells
+                pass
+            raise
