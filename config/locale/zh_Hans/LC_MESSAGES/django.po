@@ -8439,10 +8439,6 @@ msgid "The storage's file list has a wrong file size."
 msgstr "存储的文件列表里有不对的文件大小。"
 
 #: apps/storages/drivers/azure_blob.py
-msgid "The storage's file list pages are wrong (NextMarker didn't change)."
-msgstr "存储的文件列表分页不对（NextMarker 没有变）。"
-
-#: apps/storages/drivers/azure_blob.py
 msgid "Azure Blob Storage"
 msgstr "Azure Blob 存储"
 

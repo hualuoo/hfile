@@ -13,10 +13,12 @@ Paths
 
     Listings: GET /file with uri, page and page_size [docs]; Cloudreve pages by cursor by default (next_token until
     there is none), or by offset (page and total_items), and caps page_size at its max_page_size (2000) [docs; source:
-    inventory/file_utils.go, inventory/setting.go]. One file or folder: GET /file/info [docs]. A missing path answers
-    40016, and so does listing a file [source: pkg/filemanager/fs/dbfs/navigator.go]. GET /file/info refuses the
-    account's root with 403 "Not supported action" [source: service/explorer/file.go GetFileInfoService,
-    dbfs.WithNotRoot; dbfs/dbfs.go Get]: with the base path "/", a listing of one item tells that the root is there.
+    inventory/file_utils.go, inventory/setting.go]. A listing asks for `max_pages` pages at most, and a cursor (or
+    page) given before, or a page of nothing new, is an error (_cloud.Pages). One file or folder: GET /file/info
+    [docs]. A missing path answers 40016, and so does listing a file [source: pkg/filemanager/fs/dbfs/navigator.go].
+    GET /file/info refuses the account's root with 403 "Not supported action" [source: service/explorer/file.go
+    GetFileInfoService, dbfs.WithNotRoot; dbfs/dbfs.go Get]: with the base path "/", a listing of one item tells that
+    the root is there.
 
     An upload makes its file at once, with the metadata sys:upload_session_id until it ends [source: dbfs/upload.go
     PrepareUpload, CompleteUpload]. A new file is then a placeholder of the upload's size whose only entity is the one
@@ -43,7 +45,9 @@ Requests
     lists them]. A batch call (delete, move, copy, download links) whose one item fails answers 40081 with the item's
     own error in aggregated_error [source: pkg/serializer/error.go]. A failure that isn't one of Cloudreve's own errors
     (a database's, a storage's) answers code -1 without a message [source: pkg/serializer/error.go Err]: the error says
-    that Cloudreve gave no reason, with the answer's correlation_id, under which its log has it.
+    that Cloudreve gave no reason, with the answer's correlation_id, under which its log has it. A call has
+    http.CALL_SECONDS in all, its try again included, and its answer is read up to http.ANSWER_BYTES (http.fetch());
+    one that uploads has no deadline, as it takes as long as its bytes do.
 
 Versions
     Cloudreve v4 only: its API is under /api/v4 [docs: api/overview]. A Cloudreve v3 site has /api/v3 only and answers
@@ -68,12 +72,12 @@ Downloads
     service/explorer/file.go, manager/entity.go, inventory/setting.go]. With download=true the file comes as an
     attachment [docs], with Content-Disposition [source]. download_url() is that URL; open() fetches it with the
     Range, following redirects. Links are reused for at most `link_ttl` seconds per file and version
-    (primary_entity), while they have LINK_MARGIN seconds left; the site hands them out again no longer
-    (timed_download_url()). Cloudreve's own content route answers an error as JSON with HTTP 200 and no
-    Content-Disposition [source: middleware/auth.go SignRequired, routers/controllers/file.go]: that is an error
-    here. The links use Cloudreve's Site URL (Dashboard → Settings → Basic), which browsers must be able to open.
-    This server may not reach it (an internal address in docker): open() fetches a link of Cloudreve's own content
-    route at the configured address instead, whose signature covers the path only [source:
+    (primary_entity), while they have LINK_MARGIN seconds left, by Cloudreve's clock as the tokens' ends; the site
+    hands them out again no longer (timed_download_url()). Cloudreve's own content route answers an error as JSON
+    with HTTP 200 and no Content-Disposition [source: middleware/auth.go SignRequired, routers/controllers/file.go]:
+    that is an error here. The links use Cloudreve's Site URL (Dashboard → Settings → Basic), which browsers must be
+    able to open. This server may not reach it (an internal address in docker): open() fetches a link of Cloudreve's
+    own content route at the configured address instead, whose signature covers the path only [source:
     pkg/cluster/routes/routes.go MasterFileContentUrl, pkg/auth/auth.go getUrlSignContent].
 
 Uploads
@@ -102,7 +106,6 @@ from __future__ import annotations
 
 import datetime
 import email.utils
-import json
 import logging
 import time
 import urllib.parse
@@ -116,6 +119,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     TTLCache,
     as_int,
@@ -148,7 +153,6 @@ API = "/api/v4"
 CONTENT = API + "/file/content/"  # Cloudreve's own route of the files' data, which its links may be
 SAFE = "-_.!~*'()"  # what Cloudreve's PathEscape leaves as it is, besides letters and digits
 LINK_MARGIN = 60.0  # seconds a reused download link has left at least
-ANSWER_LIMIT = 1024 * 1024  # bytes of a JSON answer read instead of a download
 UPLOADING = "sys:upload_session_id"  # the metadata of a file while an upload to it is going on
 
 # Answer codes (pkg/serializer/error.go). 403 is also "Not supported action" (below a file, the root), so it gets
@@ -236,7 +240,7 @@ def _server_time(response: httpx.Response) -> datetime.datetime | None:
     """When Cloudreve sent its answer, by its own clock (the Date header); None when it doesn't say."""
     try:
         moment = email.utils.parsedate_to_datetime(response.headers.get("date", ""))
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, OverflowError, IndexError):  # OverflowError: an offset like +99999999999999999999
         return None
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=datetime.timezone.utc)
 
@@ -244,25 +248,13 @@ def _server_time(response: httpx.Response) -> datetime.datetime | None:
 def _content_refusal(response: httpx.Response) -> dict[str, Any] | None:
     """Cloudreve's JSON answer instead of a file from its own content route (a refused link), or None when the
     response is the file: Cloudreve sends a download=true file with Content-Disposition, and its errors as JSON with
-    HTTP 200 and without."""
+    HTTP 200 and without. Its first 64 KiB are read, in 10 seconds at most (http.read_error()): a download has no
+    deadline."""
     headers = response.headers
     if (response.status_code != 200 or "json" not in headers.get("content-type", "").lower()
             or "content-disposition" in headers or API not in response.url.path):
         return None
-    body = b""
-    try:
-        for chunk in response.iter_raw():
-            body += chunk
-            if len(body) > ANSWER_LIMIT:
-                break
-    except httpx.HTTPError as error:
-        raise transport_error(error, SERVICE) from None
-    finally:
-        response.close()
-    try:
-        answer = json.loads(body.decode("utf-8"))
-    except ValueError:
-        answer = None
+    answer = json_or_none(http.read_error(response))
     if not isinstance(answer, dict) or (_code(answer) in (-1, OK) and not _unexplained(answer)):
         raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
     return answer
@@ -296,7 +288,7 @@ class CloudreveDriver(StorageDriver):
 
     # Tuning; tests make them small.
     page_size: ClassVar[int] = 1000
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: a million items at 1000 a page
     token_lifetime: ClassVar[float] = 3600.0  # when Cloudreve doesn't say: its default access_token_ttl
     link_ttl: ClassVar[float] = 300.0  # seconds a download link is reused at most
 
@@ -393,9 +385,14 @@ class CloudreveDriver(StorageDriver):
         names = paths.segments(self._base) + paths.segments(path)
         return "cloudreve://my" + "".join("/" + urllib.parse.quote(name, safe=SAFE) for name in names)
 
-    def _send(self, request: httpx.Request, *, stream: bool = False, follow_redirects: bool = False) -> httpx.Response:
+    def _send(self, request: httpx.Request, *, ends: float | None = None, stream: bool = False,
+              follow_redirects: bool = False) -> httpx.Response:
+        """The answer to `request`: streamed (a download's), or read whole by `ends`, a time.monotonic() (http.fetch();
+        None: no deadline, for an upload, which takes as long as its bytes do)."""
         try:
-            return self._http.send(request, stream=stream, follow_redirects=follow_redirects)
+            if stream:
+                return self._http.send(request, stream=True, follow_redirects=follow_redirects)
+            return http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
 
@@ -426,21 +423,27 @@ class CloudreveDriver(StorageDriver):
     def _post(self, route: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], datetime.datetime | None]:
         """A call without the token (the login, the refresh): its whole answer, and when Cloudreve sent it by its
         clock."""
-        response = self._send(self._http.build_request("POST", self._url(route), json=dict(body)))
+        response = self._send(self._http.build_request("POST", self._url(route), json=dict(body)),
+                              ends=time.monotonic() + http.CALL_SECONDS)
         return self._answer(response), _server_time(response)
 
     def _call(self, method: str, route: str, *, params: Mapping[str, Any] | None = None, body: Any = None,
               content: Any = None, headers: Mapping[str, str] | None = None,
-              failure: Callable[[Mapping[str, Any]], DriverError] | None = None) -> Any:
-        """One call of the API, logged in: its data when its code is 0; else `failure` (_failure) of its answer.
-        A call Cloudreve answers as not logged in is sent again once with a new token, unless its body is a stream."""
+              failure: Callable[[Mapping[str, Any]], DriverError] | None = None, dated: bool = False) -> Any:
+        """One call of the API, logged in: its data when its code is 0 (`dated`: with when Cloudreve sent the answer by
+        its clock, for times in it); else `failure` (_failure) of its answer.
+        A call Cloudreve answers as not logged in is sent again once with a new token, unless its body is a stream. It
+        has http.CALL_SECONDS in all, its try again included; one that uploads has no deadline, as it takes as long as
+        its bytes do."""
+        ends = None if content is not None else time.monotonic() + http.CALL_SECONDS
         for attempt in range(2):
             token = self._tokens.get()
             request = self._http.build_request(method, self._url(route), params=params, json=body, content=content,
                                                headers={"Authorization": f"Bearer {token}", **(headers or {})})
-            answer = self._answer(self._send(request))
+            response = self._send(request, ends=ends)
+            answer = self._answer(response)
             if _code(answer) == OK:
-                return answer.get("data")
+                return (answer.get("data"), _server_time(response)) if dated else answer.get("data")
             if _signed_out(answer) and not attempt and content is None:
                 self._tokens.invalidate(token)  # expired early, or Cloudreve's secret changed
                 continue
@@ -528,7 +531,8 @@ class CloudreveDriver(StorageDriver):
         a file."""
         found: dict[str, dict[str, Any]] = {}  # by name: a page may repeat what the one before had
         params: dict[str, Any] = {"uri": self._uri(path), "page": 0, "page_size": self.page_size}
-        for _ in range(self.max_pages):
+        pages = Pages(SERVICE, self.max_pages)
+        while True:
             data = _dict(self._call("GET", "/file", params=params))
             files = data.get("files")
             if not isinstance(files, list):
@@ -541,15 +545,17 @@ class CloudreveDriver(StorageDriver):
                 token = pagination.get("next_token")
                 if not isinstance(token, str) or not token:
                     break
+                cursor: str | int = token
                 params = {**params, "next_page_token": token}
             else:
                 page = (as_int(pagination.get("page")) or 0) + 1
                 size = as_int(pagination.get("page_size")) or len(files)
                 if not files or page * size >= (as_int(pagination.get("total_items")) or 0):
                     break
+                cursor = page
                 params = {**params, "page": page}
-        else:
-            raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            # The next page, unless Cloudreve would go round without end: a cursor it gave before, a page of nothing new.
+            pages.next_page(cursor, [item.get("name") for item in files if isinstance(item, dict)])
         return [item for name, item in found.items() if not self._unfinished(paths.join(path, name), item)]
 
     @staticmethod
@@ -580,18 +586,20 @@ class CloudreveDriver(StorageDriver):
     def _link(self, path: str, info: Mapping[str, Any]) -> tuple[str, tuple[str, str], float]:
         """A download link of the file at `path`, whose info is `info`, its key in the cache of links, and for how
         many more seconds it is reused (0: not): for the same version of the file while it has LINK_MARGIN seconds
-        left, link_ttl at most."""
+        left, link_ttl at most. Its end is Cloudreve's time: measured from when it sent the answer by its own clock
+        (else by ours), as the tokens' ends are."""
         key = (path, str(info.get("primary_entity") or ""))
         cached = self._links.get(key)
         now = time.monotonic()
         if cached is not None and now < cached[1]:
             return cached[0], key, cached[1] - now
-        data = _dict(self._call("POST", "/file/url", body={"uris": [self._uri(path)], "download": True}))
+        data, sent = self._call("POST", "/file/url", body={"uris": [self._uri(path)], "download": True}, dated=True)
+        data = _dict(data)
         urls = data.get("urls")
         url = _dict(urls[0]).get("url") if isinstance(urls, list) and urls else None
         if not isinstance(url, str) or not url.startswith(("https://", "http://")):
             raise BackendError(gettext("%(service)s gave no download address for this file.") % {"service": SERVICE})
-        left = _left(parse_time(data.get("expires")))
+        left = _left(parse_time(data.get("expires")), sent)
         reused = min(left - LINK_MARGIN, self.link_ttl) if left is not None and left > LINK_MARGIN else 0.0
         if reused:
             self._links.put(key, (url, time.monotonic() + reused))

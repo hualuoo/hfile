@@ -22,10 +22,11 @@ Microsoft's documentation (learn.microsoft.com):
 
 Paths
     A storage source is a name prefix in one container: base path "/photos" is the prefix "photos/". The file "/a/b.txt"
-    is the blob "photos/a/b.txt"; the folder "/a" is every blob below "photos/a/", listed with the delimiter "/".
-    mkdir() writes a zero-length marker "photos/a/" with the metadata hdi_isfolder=true (Microsoft's mark of a folder),
-    so that empty folders exist. A zero-length blob "photos/a" with that metadata (the "directory stub" of AzCopy and
-    Hadoop) is a folder too.
+    is the blob "photos/a/b.txt"; the folder "/a" is every blob below "photos/a/", listed with the delimiter "/", page
+    after page (NextMarker): a NextMarker given before, a page of nothing new and more than MAX_PAGES pages are errors
+    (_cloud.Pages). mkdir() writes a zero-length marker "photos/a/" with the metadata hdi_isfolder=true (Microsoft's
+    mark of a folder), so that empty folders exist. A zero-length blob "photos/a" with that metadata (the "directory
+    stub" of AzCopy and Hadoop) is a folder too.
 
 Hierarchical namespace
     Hierarchical namespace (Data Lake Storage Gen2) accounts answer the same Blob API, with these differences, which the
@@ -41,9 +42,11 @@ Requests
     Our own client on httpx: Shared Key in the Authorization header (HMAC-SHA256 with the account key over the string to
     sign of the docs), x-ms-version API_VERSION. Transient failures (connection errors, 5xx, ServerBusy) are tried again
     when the body can be sent again; a 403 whose Date is more than 15 minutes from our clock (Azure's limit for
-    x-ms-date) corrects our clock and goes once more. A call that reads its answer whole has CALL_SECONDS in all,
-    retries included (not uploads and Put Block List). A DELETE sent again after its connection failed, that then finds
-    nothing (404), was done the first time: its answer was lost.
+    x-ms-date), but within a day of it (one further off is for the admin to set right), corrects our clock and goes once
+    more. A call that reads its answer whole has CALL_SECONDS in all, retries included; an upload has them for its
+    answer once its bytes are sent, Put Block List none. The body of an error is read for 10 seconds at most
+    (http.read_error()). A DELETE sent again after its connection failed, that then finds nothing (404), was done the
+    first time: its answer was lost.
 
 Params
     The Blob service endpoint ("https://<account>.blob.core.windows.net"; the same with .blob.core.chinacloudapi.cn for
@@ -52,13 +55,15 @@ Params
 
 Changes
     Renames, moves and copies use Copy Blob inside the account, then Delete Blob for moves: a request per blob, not
-    atomic, folders blob by blob. A copy may finish later than its answer (x-ms-copy-status: pending): the target is
-    polled with Get Blob Properties for up to copy_seconds, then the copy is aborted and the target deleted. Copy Blob
-    From URL (synchronous) isn't used: it takes sources up to 256 MiB only, and they need a SAS of their own. Deleting a
-    folder deletes its blobs one by one (Blob Batch isn't used). A blob another program named with a "." or ".." part
-    ("a/./b") can't be named in any request: httpx resolves such parts of a URL's path, while Shared Key signs it as
-    written (s3.has_dot_segment). A folder that holds one isn't deleted at all (the message names the blob, to delete
-    in the Azure portal); a move or a copy leaves such blobs where they are, and their folders with them.
+    atomic, folders blob by blob. Copy Blob goes only to a name no blob has (If-None-Match: *): of two requests moving
+    files to one new name, the later can't replace what the earlier put there. A copy may finish later than its answer
+    (x-ms-copy-status: pending): the target is polled with Get Blob Properties for up to copy_seconds, then the copy is
+    aborted and the target deleted. Copy Blob From URL (synchronous) isn't used: it takes sources up to 256 MiB only,
+    and they need a SAS of their own. Deleting a folder deletes its blobs one by one (Blob Batch isn't used). A blob
+    another program named with a "." or ".." part ("a/./b") can't be named in any request: httpx resolves such parts of
+    a URL's path, while Shared Key signs it as written (s3.has_dot_segment). A folder that holds one isn't deleted at
+    all (the message names the blob, to delete in the Azure portal); a move or a copy leaves such blobs where they are,
+    and their folders with them.
 
 Downloads
     open() reads with Get Blob and a Range header. download_url(): for a private container a service SAS of the blob
@@ -110,6 +115,7 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy, ngettext
 
 from . import http, paths
+from ._cloud import MAX_DIGITS, MAX_PAGES, Pages
 from .base import (
     AlreadyExists,
     AuthError,
@@ -126,7 +132,6 @@ from .base import (
 )
 from .s3 import (
     CHUNK,
-    MAX_ERROR_BODY,
     MAX_XML,
     MiB,
     Reply,
@@ -146,10 +151,12 @@ from .s3 import (
 )
 
 API_VERSION = "2021-08-06"  # x-ms-version and the SAS's sv: has ResourceType (2020-10-02) and Encoded names (2021-02-12)
+SERVICE = gettext_lazy("Azure Blob Storage")
 MAX_NAME_CHARS = 1024
 MAX_COPY_SOURCE = 2048  # x-ms-copy-source: "a URL of up to 2 KiB"
 CALL_SECONDS = 60.0  # a call that reads its answer whole, tries again included (BlobClient.request)
 SKEW_SECONDS = 15 * 60  # Azure refuses requests whose x-ms-date is older than this
+MAX_SKEW_SECONDS = 24 * 3600  # our clock is set by a 403's Date that far off at most (BlobClient.send)
 FOLDER_MARK = "hdi_isfolder"  # the metadata of a folder's marker, stub or Data Lake directory
 
 # The standard headers in Shared Key's string to sign, in its order.
@@ -200,7 +207,7 @@ def _http_date(value: str | None) -> datetime.datetime | None:
         return None
     try:
         parsed = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, OverflowError, IndexError):  # OverflowError: an offset like +99999999999999999999
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
 
@@ -318,6 +325,7 @@ class BlobClient:
     """A small client for one container: Shared Key requests with retries, listings, blobs, copies."""
 
     attempts = 3  # tries of a request that may be repeated
+    max_pages = MAX_PAGES  # of one listing (list_pages)
 
     def __init__(self, *, endpoint: str, account: str, key: bytes, container: str, page_size: int = 5000,
                  copy_seconds: float = 600.0, copy_poll: float = 0.5, transport: httpx.BaseTransport | None = None,
@@ -366,11 +374,14 @@ class BlobClient:
                 headers: Mapping[str, str] | None = None, body: bytes | UploadBody = b"",
                 expect: Sequence[int] = (200,), takes_long: bool = False, ends: float | None = None) -> Reply:
         """A signed request, its answer read whole, in CALL_SECONDS at most, tries again included: httpx only
-        limits each read, and a server answering slowly but steadily would hold the call. Not an upload, which
-        takes as long as its bytes do, nor a call that `takes_long`, unless `ends` is given."""
+        limits each read, and a server answering slowly but steadily would hold the call. An upload takes as long as
+        its bytes do: its answer has CALL_SECONDS once they are sent. A call that `takes_long` has no deadline, unless
+        `ends` is given."""
         if ends is None and not takes_long and not isinstance(body, UploadBody):
             ends = time.monotonic() + CALL_SECONDS
         response = self.send(method, name, query=query, headers=headers, body=body, expect=expect, ends=ends)
+        if ends is None and not takes_long:  # an upload, its bytes sent
+            ends = time.monotonic() + CALL_SECONDS
         try:
             with http.cut_off(response, ends):
                 return Reply(response.status_code, response.headers, read_limited(response, MAX_XML))
@@ -435,6 +446,10 @@ class BlobClient:
             with http.cut_off(response, ends):
                 error = self._error(response, method)
             server = _http_date(response.headers.get("date"))
+            if server is not None and abs(server.timestamp() - time.time()) > MAX_SKEW_SECONDS:
+                # Not the time (a proxy's Date, say). Set by 31 Dec 9999 23:00, our clock gave links an expiry in the
+                # year 10000 (ValueError, a 500), and an hour later every request.
+                server = None
             if (response.status_code == 403 and not skew_fixed and server is not None
                     and abs(server.timestamp() - self.now()) > SKEW_SECONDS and self._rewind(body)):
                 self.clock_offset = server.timestamp() - time.time()
@@ -461,15 +476,14 @@ class BlobClient:
         time.sleep(0.2 * 2 ** (attempt - 1) * random.uniform(0.5, 1.5))
 
     def _error(self, response: httpx.Response, method: str) -> DriverError:
-        """The error of an answer: the code from x-ms-error-code (HEAD answers have no body) or the XML body."""
-        body = b""
-        try:
-            if method != "HEAD":
-                body = read_limited(response, MAX_ERROR_BODY)
-        except (httpx.HTTPError, BackendError):
+        """The error of an answer: the code from x-ms-error-code (HEAD answers have no body) or the XML body, of which
+        the first 64 KiB are read in 10 seconds at most (http.read_error()): the answer to a download or an upload has
+        no deadline of its own, and a server could drip its error for as long as it liked."""
+        if method == "HEAD":
+            http.drain(response)
             body = b""
-        finally:
-            http.drain(response)  # a HEAD's, not read above
+        else:
+            body = http.read_error(response).content
         code, message = response.headers.get("x-ms-error-code", ""), ""
         if body.lstrip().startswith(b"<"):
             try:
@@ -539,13 +553,21 @@ class BlobClient:
                 raise
 
     def copy(self, source: str, target: str) -> None:
-        """Copy Blob inside the account. A pending copy is polled until it ends, for copy_seconds at most;
-        then it is aborted. A copy that failed, or was given up, leaves no target behind."""
+        """Copy Blob inside the account, to a name no blob has (If-None-Match: *; AlreadyExists else): two requests
+        that both found the name free can't have the later replace what the earlier copied there. A pending copy is
+        polled until it ends, for copy_seconds at most; then it is aborted. A copy that failed, or was given up,
+        leaves no target behind."""
         source_url = self.url(source)
         if len(source_url) > MAX_COPY_SOURCE:
             raise DriverError(gettext("The path is too long for Azure to copy the file: the address of its source can have at most 2 KiB."))
         deadline = time.monotonic() + self.copy_seconds
-        reply = self.request("PUT", target, headers={"x-ms-copy-source": source_url}, expect=(202,), ends=deadline)
+        try:
+            reply = self.request("PUT", target, headers={"x-ms-copy-source": source_url, "if-none-match": "*"},
+                                 expect=(202,), ends=deadline)
+        except DriverError as error:
+            if getattr(error, "status", 0) == 412:  # the condition: a blob has the name
+                raise AlreadyExists() from None
+            raise
         status, copy_id = reply.headers.get("x-ms-copy-status"), reply.headers.get("x-ms-copy-id")
         detail = None
         name = target.rpartition("/")[2]
@@ -583,8 +605,11 @@ class BlobClient:
     def list_pages(self, prefix: str, *, delimiter: str | None = "/", limit: int | None = None
                    ) -> Iterator[tuple[list[BlobItem], list[str]]]:
         """Pages of List Blobs (blobs with their metadata, and BlobPrefix names), names decoded, until NextMarker
-        is empty: a page may hold fewer than maxresults, or none, and still have a NextMarker."""
+        is empty: a page may hold fewer than maxresults, or none, and still have a NextMarker. A NextMarker given
+        before, a page of nothing new, or more than max_pages pages are a BackendError (_cloud.Pages): an endpoint
+        going round would make a listing go on without end."""
         marker = None
+        pages = Pages(SERVICE, self.max_pages)
         while True:
             query = [("restype", "container"), ("comp", "list"), ("include", "metadata"),
                      ("maxresults", str(limit or self.page_size))]
@@ -621,8 +646,7 @@ class BlobClient:
             next_marker = _text(root, "NextMarker")
             if not next_marker:
                 return
-            if next_marker == marker:
-                raise BackendError(gettext("The storage's file list pages are wrong (NextMarker didn't change)."))
+            pages.next_page(next_marker, [item.name for item in items] + prefixes)
             marker = next_marker
 
     def _name(self, element: ET.Element) -> str | None:
@@ -896,7 +920,8 @@ class AzureBlobDriver(StorageDriver):
         total = size
         chunks: Iterator[bytes] = response.iter_raw(CHUNK)
         if response.status_code == 206:
-            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", headers.get("content-range", "").strip())
+            match = re.fullmatch(rf"bytes (\d{{1,{MAX_DIGITS}}})-(\d{{1,{MAX_DIGITS}}})/(\d{{1,{MAX_DIGITS}}}|\*)",
+                                 headers.get("content-range", "").strip())  # int() refuses over 4300 digits
             if not match or int(match.group(1)) != offset or (last is not None and int(match.group(2)) != last):
                 response.close()
                 raise BackendError(gettext("The range the storage returned (Content-Range) is wrong."))

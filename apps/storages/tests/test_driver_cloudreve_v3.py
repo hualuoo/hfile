@@ -8,13 +8,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import time
 import unittest
 import urllib.parse
 import uuid
+from unittest import mock
 
 import httpx
 
 from apps.storages import config
+from apps.storages.drivers import http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -26,6 +29,7 @@ from apps.storages.drivers.base import (
 )
 from apps.storages.drivers.cloudreve_v3 import CloudreveV3Driver, _session_cookie
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
 from apps.storages.tests.fake_cloudreve_v3 import FakeCloudreveV3
 
 
@@ -53,6 +57,18 @@ class Stream(io.RawIOBase):
 
     def readinto(self, buffer):
         return self._raw.readinto(buffer)
+
+
+def slowly(first=b""):
+    """The body of an answer a server drips: `first`, then a byte every 0.1 s for 10 s."""
+    yield first
+    for _ in range(100):
+        time.sleep(0.1)
+        yield b" "
+
+
+def listing(request):
+    return request.method == "GET" and request.path.startswith("/api/v3/directory/")
 
 
 class FakeMixin:
@@ -571,6 +587,60 @@ class CloudreveV3Tests(FakeMixin, unittest.TestCase):
         self.fake.fail_status = 0
         with self.assertRaises(BackendError):  # not a Cloudreve site: the address answers a web page
             self.new_driver(url=self.fake.url + "/somewhere").list("/")
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all, its try again included: httpx only limits each read, so a server
+        answering slowly but steadily held the call (and the admin waiting on 测试连接) as long as it liked."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        answer = lambda request: (Response(200, slowly(b'{"code": 0, "data": {"objects": ['),
+                                           {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if listing(request) else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_slow_refused_link(self):
+        """A link refused with JSON instead of the file: its words are read for http.DRAIN_SECONDS at most, as they
+        come in a download, which has no deadline."""
+        d = self.new_driver()
+        self.put(d, "/a.bin", b"abc")
+        answer = lambda request: (Response(200, slowly(b'{"code": 40020, "msg": "invalid sign"}'),
+                                           {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if request.method == "GET" and request.path.startswith("/api/v3/file/download/") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "DRAIN_SECONDS", 0.5), \
+                self.assertRaises(DriverError):
+            read(d, "/a.bin")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read (a listing has the whole folder): one without end (a broken
+        server, or a proxy before it) was read into memory as long as it went on."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        body = LongBody(b'{"code": 0, "data": {"objects": [], "policy": {}}}')
+        answer = lambda request: Response(200, body, {"Content-Type": "application/json"}, length=LONG) if listing(request) else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood, a listing's or
+        a refused link's."""
+        d = self.new_driver()
+        self.put(d, "/a.bin", b"abc")
+        deep = Response(200, b"[" * 20000 + b"]" * 20000, {"Content-Type": "application/json"})
+        refused = lambda request: request.method == "GET" and request.path.startswith("/api/v3/file/download/")
+        with self.subTest("a listing"), self.fake.server.intercepting(lambda request: deep if listing(request) else None):
+            with self.assertRaises(BackendError):
+                d.list("/")
+        with self.subTest("a refused link"), self.fake.server.intercepting(lambda request: deep if refused(request) else None):
+            with self.assertRaises(BackendError):
+                read(d, "/a.bin")
 
     # -- settings
 

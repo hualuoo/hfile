@@ -36,7 +36,9 @@ Requests
     pkg/serializer/response.go, error.go]: 401 not logged in, 40016 (or 404) not found, 40004 a name taken, 40052 a name
     refused, 40049 a file larger than the storage policy takes, 40050 a file type it doesn't take, 40051 the account out
     of space, 40054 a name being uploaded already, 203 a delete Cloudreve did only in part [source:
-    pkg/filesystem/errors.go, manage.go].
+    pkg/filesystem/errors.go, manage.go]. A call has http.CALL_SECONDS in all, its try again included, and its answer
+    (a listing has the whole folder) is read up to http.ANSWER_BYTES (http.fetch()); one that uploads has no deadline,
+    as it takes as long as its bytes do.
 
 Versions
     The routes are under /api/v3; those used here are the same from 3.5.0 to 3.8.3 [source: routers/router.go of each].
@@ -105,9 +107,9 @@ Limits
 
 from __future__ import annotations
 
-import json
 import logging
 import secrets
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -152,7 +154,6 @@ SERVICE = gettext_lazy("Cloudreve")
 API = "/api/v3"
 COOKIE = "cloudreve-session"
 SPARE = ".hfile-upload-"  # the start of the name of an upload that is to replace a file
-ANSWER_LIMIT = 1024 * 1024  # bytes of a JSON answer read instead of a download
 
 # Answer codes (pkg/serializer/error.go). 203 is a two-factor login, and a delete done in part.
 OK, PARTLY, SIGNED_OUT = 0, 203, 401
@@ -213,25 +214,13 @@ def _spare(name: str) -> str:
 
 def _content_refusal(response: httpx.Response) -> dict[str, Any] | None:
     """Cloudreve's JSON answer instead of a file from its own download route (a refused link), or None when the response
-    is the file: Cloudreve sends a file with Content-Disposition, and its errors as JSON with HTTP 200 and without."""
+    is the file: Cloudreve sends a file with Content-Disposition, and its errors as JSON with HTTP 200 and without. Its
+    first 64 KiB are read, in 10 seconds at most (http.read_error()): a download has no deadline."""
     headers = response.headers
     if (response.status_code != 200 or "json" not in headers.get("content-type", "").lower()
             or "content-disposition" in headers or API + "/" not in response.url.path):
         return None
-    body = b""
-    try:
-        for chunk in response.iter_raw():
-            body += chunk
-            if len(body) > ANSWER_LIMIT:
-                break
-    except httpx.HTTPError as error:
-        raise transport_error(error, SERVICE) from None
-    finally:
-        response.close()
-    try:
-        answer = json.loads(body.decode("utf-8"))
-    except ValueError:
-        answer = None
+    answer = json_or_none(http.read_error(response))
     if not isinstance(answer, dict) or _code(answer) in (None, OK):
         raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
     return answer
@@ -306,7 +295,8 @@ class CloudreveV3Driver(StorageDriver):
         """TokenCache's refresh: the session cookie of a new login with the email and password."""
         email, password = str(self.config.get("email") or "").strip(), str(self.config.get("password") or "")
         response = self._send(self._http.build_request("POST", self._url("/user/session"),
-                                                       json={"userName": email, "Password": password}))
+                                                       json={"userName": email, "Password": password}),
+                              ends=time.monotonic() + http.CALL_SECONDS)
         answer = self._answer(response)
         code, message = _code(answer), _message(answer)
         if code == OK:
@@ -342,9 +332,14 @@ class CloudreveV3Driver(StorageDriver):
         """Cloudreve's path of a storage path, as request bodies have it."""
         return "/" + "/".join(self._names_of(path))
 
-    def _send(self, request: httpx.Request, *, stream: bool = False, follow_redirects: bool = False) -> httpx.Response:
+    def _send(self, request: httpx.Request, *, ends: float | None = None, stream: bool = False,
+              follow_redirects: bool = False) -> httpx.Response:
+        """The answer to `request`: streamed (a download's), or read whole by `ends`, a time.monotonic() (http.fetch();
+        None: no deadline, for an upload, which takes as long as its bytes do)."""
         try:
-            return self._http.send(request, stream=stream, follow_redirects=follow_redirects)
+            if stream:
+                return self._http.send(request, stream=True, follow_redirects=follow_redirects)
+            return http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
 
@@ -374,12 +369,15 @@ class CloudreveV3Driver(StorageDriver):
     def _call(self, method: str, route: str, *, body: Any = None, content: Any = None,
               headers: Mapping[str, str] | None = None, missing: str | None = None) -> Any:
         """One call of the API, logged in: its data when its code is 0, else a DriverError (_failure). A call Cloudreve
-        answers as not logged in is sent again once after a new login, unless its body is a stream."""
+        answers as not logged in is sent again once after a new login, unless its body is a stream. It has
+        http.CALL_SECONDS in all, its try again included; one that uploads has no deadline, as it takes as long as its
+        bytes do."""
+        ends = None if content is not None else time.monotonic() + http.CALL_SECONDS
         for attempt in range(2):
             cookie = self._session.get()
             request = self._http.build_request(method, self._url(route), json=body, content=content,
                                                headers={"Cookie": f"{COOKIE}={cookie}", **(headers or {})})
-            answer = self._answer(self._send(request), missing)
+            answer = self._answer(self._send(request, ends=ends), missing)
             if _code(answer) == OK:
                 return answer.get("data")
             if _code(answer) == SIGNED_OUT:

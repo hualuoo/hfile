@@ -36,16 +36,21 @@ Requests
     Errors carry {"HttpCode", "Message"} (an array of them in the reference; one alone is read too). Bunny limits how
     many requests run at once, answering 429, or 400 "Unable to process request", above that [docs: limits]: those, 5xx
     answers and connection errors are tried again (`attempts`), when the request body can be sent again. A DELETE sent
-    again after its connection failed, that then finds nothing (404), was done the first time: its answer was lost.
+    again after its connection failed, that then finds nothing (404), was done the first time: its answer was lost. A
+    call whose answer is read whole has http.CALL_SECONDS in all, its tries and waits included; an upload and a
+    download take as long as their bytes do. The body of an error, and an upload's answer, are read for 10 seconds at
+    most (http.read_error(), http.drain()).
 
 Changes
     Bunny has no renames, moves or copies: "Renaming files or folders directly on Bunny Storage is not currently
     supported by design" [docs: limits], and the API has no such call. can_move and can_copy are False (the site copies
     files itself and refuses folder copies). rename() of a file downloads it, uploads it under the new name, then
-    deletes it, as the docs advise: not atomic, and the file goes through this server. Renaming a folder raises
-    Unsupported. Whether Bunny ignores case in names isn't documented: a rename that only changes the case goes through
-    a third name (base.rename_through), which is right either way. Bunny's integration test waits a second between an
-    upload and a delete of the same file, which may otherwise not delete it [SDK]: that third name may be left behind.
+    deletes it, as the docs advise: not atomic, and the file goes through this server. Renames to one name go one at a
+    time: Bunny's PUT replaces a file, and of two that both found the name free, the later would replace the earlier's
+    file. Renaming a folder raises Unsupported. Whether Bunny ignores case in names isn't documented: a rename that only
+    changes the case goes through a third name (base.rename_through), which is right either way. Bunny's integration
+    test waits a second between an upload and a delete of the same file, which may otherwise not delete it [SDK]: that
+    third name may be left behind.
 
 Downloads
     open() reads GET <path> with a Range header; an answer of the whole file (200) is cut here, as the documentation
@@ -81,7 +86,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
 import logging
 import random
 import re
@@ -95,7 +99,19 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy, ngettext
 
 from . import http, paths
-from ._cloud import as_int, parse_time, range_header, redirected, response_stream, retry_after, short, transport_error, usable_name
+from ._cloud import (
+    KeyedLocks,
+    as_int,
+    parse_json,
+    parse_time,
+    range_header,
+    redirected,
+    response_stream,
+    retry_after,
+    short,
+    transport_error,
+    usable_name,
+)
 from .base import (
     AlreadyExists,
     AuthError,
@@ -168,16 +184,13 @@ def bunny_error(status: int, message: str = "", reason: str = "") -> DriverError
     return error
 
 
-def _json(raw: bytes) -> Any:
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
+def _too_slow() -> BackendError:
+    return BackendError(gettext("%(service)s didn't finish answering in time. Please try again later.") % {"service": SERVICE})
 
 
 def _message(raw: bytes) -> str:
     """The Message of an error body: {"HttpCode", "Message"}, an array of them, or text."""
-    answer = _json(raw)
+    answer = parse_json(raw)
     if isinstance(answer, list) and answer:
         answer = answer[0]
     if isinstance(answer, dict):
@@ -278,6 +291,7 @@ class BunnyStorageDriver(StorageDriver):
             self._pull = ""  # validate_config refuses it: downloads go through the site
         self._token_key = str(self.config.get("token_key") or "")
         self._no_describe = False  # set when Bunny refuses DESCRIBE (_describe)
+        self._names = KeyedLocks()  # of the names files are renamed to (_move_file)
         self.can_direct_download = bool(self._pull)  # type: ignore[misc]
         kwargs: dict[str, Any] = {"transport": self.transport} if self.transport is not None else {}
         self._http = http.client(**kwargs)
@@ -318,9 +332,11 @@ class BunnyStorageDriver(StorageDriver):
     # -- requests
 
     def _send(self, method: str, remote: str, *, folder: bool = False, headers: Mapping[str, str] | None = None,
-              body: bytes | UploadBody = b"", expect: Sequence[int] = (200,)) -> httpx.Response:
+              body: bytes | UploadBody = b"", expect: Sequence[int] = (200,),
+              ends: float | None = None) -> httpx.Response:
         """A request about `remote` (a path in the zone; `folder`: with the trailing "/"); the streaming response when
-        its status is expected, else the mapped DriverError."""
+        its status is expected, else the mapped DriverError. With `ends` (a time.monotonic()), no try starts after it
+        and none waits beyond it."""
         if not self._api:
             raise BackendError(gettext("The storage source's Endpoint is set wrong. Please ask the administrator to check it."))
         url = f"{self._api}/{quote(self._zone, safe='')}{quote(remote, safe='/')}"
@@ -330,6 +346,9 @@ class BunnyStorageDriver(StorageDriver):
         attempt = 0
         while True:
             attempt += 1
+            left = None if ends is None else ends - time.monotonic()
+            if left is not None and left <= 0:
+                raise _too_slow()
             sent = {"AccessKey": self._password, **(headers or {})}
             if isinstance(body, UploadBody):
                 content: Any = body.chunks()
@@ -339,11 +358,15 @@ class BunnyStorageDriver(StorageDriver):
                 if method == "PUT":
                     sent["Content-Length"] = str(len(body))
             backoff = 0.2 * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+            timeout = {} if left is None else {
+                "timeout": httpx.Timeout(min(http.TIMEOUT, left), connect=min(http.CONNECT_TIMEOUT, left))}
             try:
-                request = self._http.build_request(method, url, headers=sent, content=content)
+                request = self._http.build_request(method, url, headers=sent, content=content, **timeout)
                 response = self._http.send(request, stream=True)
             except httpx.TransportError as exc:
                 self.log.warning("Bunny %s %s: %s (try %d)", method, remote, type(exc).__name__, attempt)
+                if ends is not None and time.monotonic() >= ends:
+                    raise _too_slow() from None
                 if attempt < self.attempts and self._rewind(body):
                     self._pause(backoff)
                     resent = True
@@ -354,7 +377,8 @@ class BunnyStorageDriver(StorageDriver):
                 return response  # a DELETE sent again that finds nothing: the first one was done, its answer lost
             if 300 <= response.status_code < 400:
                 raise redirected(response, SERVICE)
-            error = self._error(response)
+            with http.cut_off(response, ends):
+                error = self._error(response)
             if ((error.busy or response.status_code in _RETRY_STATUS)  # type: ignore[attr-defined]
                     and attempt < self.attempts and self._rewind(body)):
                 wait = retry_after(response, default=backoff)
@@ -365,23 +389,25 @@ class BunnyStorageDriver(StorageDriver):
             raise error
 
     def _request(self, method: str, remote: str, *, limit: int = MAX_ANSWER, **kwargs: Any) -> Reply:
-        """A request whose answer is read whole."""
-        response = self._send(method, remote, **kwargs)
+        """A request whose answer is read whole, in http.CALL_SECONDS at most, its tries and waits included: httpx only
+        limits each read, and a server answering slowly but steadily would hold the call."""
+        ends = time.monotonic() + http.CALL_SECONDS
+        response = self._send(method, remote, ends=ends, **kwargs)
+        cut = None
         try:
-            return Reply(response.status_code, response.headers, read_limited(response, limit))
+            with http.cut_off(response, ends) as cut:
+                return Reply(response.status_code, response.headers, read_limited(response, limit))
         except httpx.HTTPError as exc:
+            if (cut is not None and cut.is_set()) or time.monotonic() >= ends:
+                raise _too_slow() from None
             raise BackendError(gettext("Reading the storage's answer failed (%(error)s).") % {"error": type(exc).__name__}) from exc
         finally:
             response.close()
 
     def _error(self, response: httpx.Response) -> DriverError:
-        try:
-            raw = read_limited(response, MAX_ANSWER)
-        except (httpx.HTTPError, BackendError):
-            raw = b""
-        finally:
-            response.close()
-        message = _message(raw)
+        """The DriverError of an error answer, its body read for the message: the first 64 KiB, in 10 seconds at most
+        (http.read_error()), as a download's or an upload's has no deadline of its own."""
+        message = _message(http.read_error(response).content)
         self.log.log(logging.DEBUG if response.status_code == 404 else logging.INFO,
                      "Bunny error: HTTP %s %s", response.status_code, message)
         return bunny_error(response.status_code, message, response.reason_phrase)
@@ -419,7 +445,7 @@ class BunnyStorageDriver(StorageDriver):
             reply = self._request("GET", remote, folder=True, headers={"Accept": "application/json"}, limit=MAX_LISTING)
         except NotFound:
             return None
-        answer = _json(reply.content)
+        answer = parse_json(reply.content)
         if not isinstance(answer, list):
             raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
         return [item for item in answer if isinstance(item, dict)]
@@ -441,7 +467,7 @@ class BunnyStorageDriver(StorageDriver):
             if status in (400, 405, 501) and not getattr(error, "busy", False):
                 return None, False
             raise
-        answer = _json(reply.content)
+        answer = parse_json(reply.content)
         return (answer, True) if isinstance(answer, dict) else (None, False)
 
     @staticmethod
@@ -548,7 +574,8 @@ class BunnyStorageDriver(StorageDriver):
         checksum = _sha256(data, size, body.start)
         if checksum is not None:
             headers["Checksum"] = checksum
-        self._request("PUT", self._remote(path), headers=headers, body=body, expect=(200, 201))
+        # As long as its bytes take, no deadline in all; its answer isn't needed, nor read long (http.drain()).
+        http.drain(self._send("PUT", self._remote(path), headers=headers, body=body, expect=(200, 201)))
 
     def write(self, path: str, data: BinaryIO, size: int) -> None:
         if path == "/":
@@ -574,17 +601,20 @@ class BunnyStorageDriver(StorageDriver):
         self._request("DELETE", self._remote(path), folder=entry.is_dir, expect=(200, 204))
 
     def _move_file(self, source: str, target: str) -> None:
-        """A file renamed by hand: downloaded, uploaded as `target`, then deleted."""
-        if self._lookup(target) is not None:
-            raise AlreadyExists()
-        stream = self.open(source)
-        try:
-            if stream.size is None:
-                raise Unsupported(gettext("This file's size is unknown, so it can't be copied."))
-            self._put(target, _Reader(stream), stream.size)  # type: ignore[arg-type]
-        finally:
-            stream.close()
-        self._request("DELETE", self._remote(source), expect=(200, 204))
+        """A file renamed by hand: downloaded, uploaded as `target`, then deleted. Renames to one name go one at a time
+        (the name's casefold(): Bunny may ignore case): Bunny has no PUT that only makes a new file, and of two renames
+        that both found the name free, the later would replace the earlier's file, whose source was then deleted."""
+        with self._names.hold(target.casefold()):
+            if self._lookup(target) is not None:
+                raise AlreadyExists()
+            stream = self.open(source)
+            try:
+                if stream.size is None:
+                    raise Unsupported(gettext("This file's size is unknown, so it can't be copied."))
+                self._put(target, _Reader(stream), stream.size)  # type: ignore[arg-type]
+            finally:
+                stream.close()
+            self._request("DELETE", self._remote(source), expect=(200, 204))
 
     def rename(self, path: str, new_name: str) -> None:
         if path == "/":

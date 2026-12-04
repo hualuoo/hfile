@@ -48,6 +48,7 @@ from apps.storages.drivers.base import (
 from apps.storages.drivers.s3 import content_disposition
 from apps.storages.tests.contract import DriverContract
 from apps.storages.tests.fake_azure_blob import FakeAzureBlob
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
 
 MiB = 1024 * 1024
 
@@ -109,6 +110,14 @@ def read(driver, path, offset=0, length=None):
 
 def names(driver, path):
     return sorted(entry.name for entry in driver.list(path))
+
+
+def slowly(first=b""):
+    """The body of an answer a server drips: `first`, then a byte every 0.1 s for 10 s."""
+    yield first
+    for _ in range(100):
+        time.sleep(0.1)
+        yield b" "
 
 
 class NonSeekable(io.RawIOBase):
@@ -464,6 +473,16 @@ class CopyTests(FakeMixin, unittest.TestCase):
             self.d.copy(path, "/dst")
         self.assertEqual(len(self.copy_requests()), before)
 
+    def test_two_moves_to_one_name(self):
+        """Two requests moving files to one new name both found it free, and the later copy replaced the earlier's:
+        that file was lost, its source deleted. Copy Blob goes only to a name no blob has (If-None-Match: *)."""
+        put(self.d, "/dst/a.txt", b"there first")
+        with mock.patch.object(AzureBlobDriver, "_exists", return_value=False), self.assertRaises(AlreadyExists):
+            self.d.move("/a.txt", "/dst")  # as if it had looked before the other one's copy
+        self.assertEqual(read(self.d, "/dst/a.txt"), b"there first")
+        self.assertEqual(read(self.d, "/a.txt"), b"source")
+        self.assertEqual(self.copy_requests()[-1].headers["if-none-match"], "*")
+
 
 # --- listings ---------------------------------------------------------------------------------------
 
@@ -503,11 +522,96 @@ class PagingTests(FakeMixin, unittest.TestCase):
         with self.assertRaises(BackendError):
             d.list("/")
 
+    @staticmethod
+    def pages(asked, name, marker):
+        """A handler of listings whose nth page has the blob name(n) and the NextMarker marker(n), the markers asked
+        with put in `asked`; the 50th is the last (a driver that went on would take ever so long)."""
+        def handler(request):
+            asked.append(request.url.params.get("marker"))
+            return httpx.Response(200, content=listing([name(len(asked))], marker(len(asked)) if len(asked) < 50 else ""))
+        return handler
+
+    def test_markers_that_go_round(self):
+        """A NextMarker given before (A, B, A, ...), or a page of nothing new (a server ignoring the marker), ends a
+        listing with an error: only a NextMarker that didn't move was noticed, and a listing could go on without end."""
+        for case, name, marker, pages in (("markers going round", lambda n: f"f{n}.txt", lambda n: "BA"[n % 2 == 0], 3),
+                                          ("the same page", lambda n: "a.txt", str, 2)):
+            asked = []
+            with self.subTest(case):
+                with self.assertRaises(BackendError):
+                    mock_driver(self, self.pages(asked, name, marker)).list("/")
+                self.assertEqual(len(asked), pages)
+
+    def test_at_most_max_pages(self):
+        asked = []
+        endless = self.pages(asked, lambda n: f"f{n}.txt", str)  # new names, new markers
+        with mock.patch.object(BlobClient, "max_pages", 3), self.assertRaises(BackendError):
+            mock_driver(self, endless).list("/")
+        self.assertEqual(asked, [None, "1", "2"])
+
+
+class DeadlineTests(FakeMixin, unittest.TestCase):
+    """A call that reads its answer whole has CALL_SECONDS in all; an upload's answer has them once its bytes are sent;
+    the error to a download or an upload is read for http.DRAIN_SECONDS at most."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.new_driver()
+        self.started = time.monotonic()
+
+    def quick(self):
+        self.assertLess(time.monotonic() - self.started, 5)
+
+    def test_a_slow_listing(self):
+        answer = lambda request: (Response(200, slowly(b"<?xml version=\"1.0\"?>"), {"Transfer-Encoding": "chunked"})
+                                  if request.arg("comp") == "list" else None)
+        with self.fake.server.intercepting(answer), mock.patch("apps.storages.drivers.azure_blob.CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.d.list("/")
+        self.quick()
+
+    def test_a_slow_answer_to_an_upload(self):
+        """Its bytes take as long as they do; its answer was read for as long as the server dripped it."""
+        answer = lambda request: (Response(201, slowly(), {"Transfer-Encoding": "chunked"})
+                                  if request.method == "PUT" else None)
+        with self.fake.server.intercepting(answer), mock.patch("apps.storages.drivers.azure_blob.CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            put(self.d, "/a.txt", b"abc")
+        self.quick()
+
+    def test_a_slow_error_to_a_download(self):
+        """A download has no deadline: nor had the body of its error, read for as long as the server dripped it."""
+        put(self.d, "/a.txt", b"abc")
+        answer = lambda request: (Response(409, slowly(b"<?xml"), {"Transfer-Encoding": "chunked",
+                                                                    "x-ms-error-code": "LeaseIdMissing"})
+                                  if request.method == "GET" and request.path.endswith("/a.txt") else None)
+        self.started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch("apps.storages.drivers.http.DRAIN_SECONDS", 0.5), \
+                self.assertRaises(BackendError) as caught:
+            read(self.d, "/a.txt")
+        self.quick()
+        self.assertIn("LeaseIdMissing", str(caught.exception))
+
+    def test_a_long_answer(self):
+        body = LongBody(b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults>')
+        answer = lambda request: Response(200, body, length=LONG) if request.arg("comp") == "list" else None
+        with self.fake.server.intercepting(answer), mock.patch("apps.storages.drivers.azure_blob.MAX_XML", MiB), \
+                self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
 
 # --- errors (mock answers) --------------------------------------------------------------------------
 
 MOCK_KEY = base64.b64encode(b"\x07" * 64).decode()
 EMPTY_LIST = b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+
+
+def listing(names, next_marker="", properties="<Content-Length>1</Content-Length>"):
+    """A page of List Blobs: blobs of these names, each with these properties."""
+    blobs = "".join(f"<Blob><Name>{name}</Name><Properties>{properties}</Properties></Blob>" for name in names)
+    return (f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{blobs}</Blobs>'
+            f"<NextMarker>{next_marker}</NextMarker></EnumerationResults>").encode()
 
 
 def mock_driver(test, handler, **changes):
@@ -667,6 +771,51 @@ class ErrorTests(unittest.TestCase):
         self.assertIn("AuthenticationFailed", text)
         self.assertNotIn(MOCK_KEY, text)
         self.assertNotIn("SharedKey", text)
+
+    def test_a_date_far_off_isnt_taken_for_the_time(self):
+        """A 403 dated far off (by a proxy, say) set our clock by it. Dated in the year 9999, every link after it
+        failed (ValueError, a 500: the year 10000 is out of range), and every request too once our clock got there (at
+        once with the offset -2359); dated 1900, everything was signed in 1900. A Date more than a day off our clock
+        isn't believed, nor one email.utils can't read (OverflowError, a 500 too): the storage's error stands."""
+        for date in ("Fri, 31 Dec 9999 23:00:00 GMT", "Fri, 31 Dec 9999 23:59:59 -2359", "Mon, 01 Jan 1900 00:00:00 GMT",
+                     "Fri, 31 Dec 2027 23:00:00 +99999999999999999999"):
+            calls = []
+
+            def handler(request, date=date, calls=calls):
+                calls.append(request)
+                if len(calls) == 1:
+                    return xml_error(403, "AuthenticationFailed", date=date)
+                return httpx.Response(200, content=EMPTY_LIST)
+
+            with self.subTest(date=date):
+                d = mock_driver(self, handler)
+                with self.assertRaises(AuthError):
+                    d.list("/")
+                self.assertEqual(d._blob().clock_offset, 0.0)
+                self.assertEqual(d.list("/"), [])
+                self.assertIn("&sig=", d.download_url("/a.bin", filename="a.bin"))
+
+    def test_dates_that_cant_be_read(self):
+        """A Last-Modified email.utils can't read (OverflowError: a 500 at the site) is no time."""
+        date = "Fri, 31 Dec 2027 23:00:00 +99999999999999999999"
+        page = listing(["a.txt"], properties=f"<Content-Length>1</Content-Length><Last-Modified>{date}</Last-Modified>")
+        d = mock_driver(self, lambda request: httpx.Response(200, headers={"content-length": "1", "last-modified": date})
+                        if request.method == "HEAD" else httpx.Response(200, content=page))
+        self.assertEqual([(entry.name, entry.modified) for entry in d.list("/")], [("a.txt", None)])
+        self.assertIsNone(d.stat("/a.txt").modified)
+
+    def test_numbers_of_too_many_digits(self):
+        """int() refuses more than 4300 digits (ValueError, a 500 at the site): a range written with more digits than
+        a 64-bit number has is a wrong one, as a size of a listing that isn't a number was."""
+        for content_range in ("bytes 0-0/" + "1" * 5000, "bytes " + "1" * 5000 + "-0/1", "bytes 0-" + "1" * 5000 + "/2"):
+            with self.subTest(content_range=content_range[:12]):
+                d = mock_driver(self, lambda request, value=content_range: httpx.Response(
+                    206, content=b"x", headers={"content-range": value, "content-length": "1"}))
+                with self.assertRaises(BackendError):
+                    d.open("/a.bin", 0, 1)
+        page = listing(["a.txt"], properties=f"<Content-Length>{'1' * 5000}</Content-Length>")
+        with self.assertRaises(BackendError):
+            mock_driver(self, lambda request: httpx.Response(200, content=page)).list("/")
 
 
 class SnapshotTests(FakeMixin, unittest.TestCase):

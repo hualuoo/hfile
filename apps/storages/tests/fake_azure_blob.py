@@ -17,8 +17,8 @@ without any code of the driver: it signs nothing, it checks.
   can't carry come percent-encoded with Encoded="true".
 - Get Blob (Range), Get Blob Properties (errors with no body, the code in x-ms-error-code), Put Blob
   (x-ms-blob-type and Content-Length required, Content-MD5 computed and sent back), Put Block (Base64 ids of at
-  most 64 bytes, of one length per blob), Put Block List, Copy Blob (source URL of this account, at most 2 KiB),
-  Abort Copy Blob, Delete Blob (SnapshotsPresent).
+  most 64 bytes, of one length per blob), Put Block List, Copy Blob (source URL of this account, at most 2 KiB;
+  If-None-Match: * copies only to a name no blob has, else 412), Abort Copy Blob, Delete Blob (SnapshotsPresent).
 - Errors as <Error><Code/><Message/></Error> with x-ms-error-code; AuthenticationFailed carries the server's
   string to sign, as Azure's does. A request whose body ends before its Content-Length (the client went away)
   is dropped unanswered, and stores nothing.
@@ -629,6 +629,8 @@ class FakeAzureBlob:
         source = source_store["blobs"].get(urllib.parse.unquote(blob_raw)) if source_store is not None else None
         if source is None or source.kind != "file":
             raise error(404, "CannotVerifyCopySource", "The specified blob does not exist.")
+        if req.header("If-None-Match") == "*" and name in blobs:
+            raise error(412, "TargetConditionNotMet", "The target condition specified using HTTP conditional header(s) is not met.")
         self._writable(blobs, name)
         copy = {"id": str(uuid.uuid4()), "source": source_url, "mode": self.copy_mode}
         if self.copy_mode == "sync":

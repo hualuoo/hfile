@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import time
 import unittest
 import uuid
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -19,6 +20,7 @@ from apps.storages.drivers import http, kodbox
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, InvalidPath, NotFound
 from apps.storages.drivers.kodbox import KodBoxDriver
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_kodbox import UPLOAD, FakeKodBox, hash_simple
 
 
@@ -46,6 +48,23 @@ class Stream(io.RawIOBase):
 
     def readinto(self, buffer):
         return self._raw.readinto(buffer)
+
+
+def slowly(first=b""):
+    """The body of an answer a server drips: `first`, then a byte every 0.1 s for 10 s."""
+    yield first
+    for _ in range(100):
+        time.sleep(0.1)
+        yield b" "
+
+
+def call(route):
+    """Whether a request of intercepting() is KodBox's `route` (the first key of index.php's query)."""
+    return lambda request: request.raw_query.split("&", 1)[0] == route
+
+
+def file(n):
+    return {"path": f"{{source:{1000 + n}}}/", "name": f"f{n}.txt", "type": "file", "size": 1, "modifyTime": 1767225600}
 
 
 class FakeMixin:
@@ -234,6 +253,48 @@ class KodBoxTests(FakeMixin, unittest.TestCase):
         self.assertEqual([(call["page"], call["pageNum"]) for call in calls], [("1", "100"), ("2", "100"), ("3", "100")])
         self.fake.max_page_num = 40  # KodBox's pages may be smaller than asked: its pageTotal is followed
         self.assertEqual(len(d.list("/big")), 230)
+
+    @staticmethod
+    def pages(page, asked):
+        """An answer for intercepting(): page(n) as the data of the nth page of a listing, each asked for with the page
+        put in `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if not call("explorer/list/path")(request):
+                return None
+            asked.append(request.form().get("page"))
+            data = page(len(asked)) if len(asked) < 50 else {"folderList": [], "fileList": [], "pageInfo": {"pageTotal": 1}}
+            return json_response({"code": True, "data": data})
+        return answer
+
+    def test_pages_of_nothing_new(self):
+        """A page of nothing new (KodBox ignoring the page asked for) ends a listing with an error: it went on for 10,000
+        pages."""
+        d = self.new_driver()
+        d.list("/")  # logged in, the account's folder found
+        asked = []
+        same = self.pages(lambda n: {"fileList": [file(1), file(2)], "pageInfo": {"pageTotal": 100}}, asked)
+        with self.fake.server.intercepting(same), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["1", "2"])
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver(driver_class=driver_class(max_pages=3))
+        d.list("/")
+        asked = []
+        endless = self.pages(lambda n: {"fileList": [file(n)], "pageInfo": {"pageTotal": 100}}, asked)  # new ids
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["1", "2", "3"])
+
+    def test_lists_that_arent(self):
+        """A folderList or fileList that isn't a list (a number: TypeError, a 500 at the site) can't be understood."""
+        d = self.new_driver()
+        d.list("/")
+        for value in (5, "x", {"a": 1}):
+            with self.subTest(value=value):
+                odd = self.pages(lambda n, value=value: {"folderList": value, "fileList": [], "pageInfo": {}}, [])
+                with self.fake.server.intercepting(odd), self.assertRaises(BackendError):
+                    d.list("/")
 
     def test_the_account_folder(self):
         """The root is the account's own folder; its safe box ({block:safe}/) isn't a {source:ID}/ and is left out."""
@@ -491,6 +552,72 @@ class KodBoxTests(FakeMixin, unittest.TestCase):
         self.fake.fail_status = 0
         with self.assertRaises(BackendError):  # not a KodBox site
             self.new_driver(url=self.fake.url + "/storage").list("/")
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its try again included: httpx only limits each read, so a server
+        answering slowly but steadily held the call (and the admin waiting on 测试连接) as long as it liked."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        answer = lambda request: (Response(200, slowly(b'{"code": true, "data": {"folderList": ['),
+                                           {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if call("explorer/list/path")(request) else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_slow_refused_download(self):
+        """KodBox's JSON instead of the file: its words are read for http.DRAIN_SECONDS at most, as they come in a
+        download, which has no deadline."""
+        d = self.new_driver()
+        self.put(d, "/a.txt", b"a")
+        answer = lambda request: (Response(200, slowly('{"code": false, "data": "您没有此权限"}'.encode()),
+                                           {"Content-Type": "application/json", "X-Request-Error": "1",
+                                            "Transfer-Encoding": "chunked"})
+                                  if call("explorer/index/fileOut")(request) else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "DRAIN_SECONDS", 0.5), \
+                self.assertRaises(DriverError):
+            read(d, "/a.txt")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_slow_logout(self):
+        """close() gives KodBox logout_timeout seconds in all: it was each read's, and a logout answered slowly but
+        steadily held close() as long as it went on."""
+        d = self.new_driver(driver_class=driver_class(logout_timeout=0.5))
+        d.list("/")
+        answer = lambda request: (Response(200, slowly(b'{"code": true'), {"Content-Type": "application/json",
+                                                                          "Transfer-Encoding": "chunked"})
+                                  if call("user/index/logout")(request) else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer):
+            d.close()
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end (a broken server, or a proxy before it) was
+        read into memory as long as it went on."""
+        d = self.new_driver()
+        d.list("/")
+        body = LongBody(b'{"code": true, "data": {"folderList": [], "fileList": []}}')
+        answer = lambda request: (Response(200, body, {"Content-Type": "application/json"}, length=LONG)
+                                  if call("explorer/list/path")(request) else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood, a listing's or
+        one instead of a download."""
+        d = self.new_driver()
+        self.put(d, "/a.txt", b"a")
+        deep = Response(200, b"[" * 20000 + b"]" * 20000, {"Content-Type": "application/json", "X-Request-Error": "1"})
+        for case, route in (("a listing", "explorer/list/path"), ("a download", "explorer/index/fileOut")):
+            with self.subTest(case), self.fake.server.intercepting(lambda request, route=route: deep if call(route)(request) else None):
+                with self.assertRaises(BackendError):
+                    read(d, "/a.txt") if case == "a download" else d.list("/")
 
     # -- settings
 

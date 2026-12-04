@@ -17,15 +17,19 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from apps.storages import config as storage_config
+from apps.storages.drivers import bunny, http
 from apps.storages.drivers.base import (
+    AlreadyExists,
     AuthError,
     BackendError,
     DriverError,
+    Entry,
     InvalidPath,
     NotADirectory,
     NotFound,
@@ -35,6 +39,7 @@ from apps.storages.drivers.bunny import ENDPOINTS, BunnyStorageDriver, advanced_
 from apps.storages.drivers.s3 import content_type_of
 from apps.storages.tests.contract import DriverContract
 from apps.storages.tests.fake_bunny import FakeBunny
+from apps.storages.tests.fake_cloud_http import LONG, FakeServer, LongBody, Response
 
 TOKEN_KEY = "fake-pull-zone-key"
 fake: FakeBunny
@@ -368,6 +373,41 @@ class RenameTests(unittest.TestCase):
                     d.rename("/a.txt", new_name)
         self.assertEqual(fake.files(), {"/a.txt": b"a"})
 
+    def test_two_renames_to_one_name(self):
+        """Two requests renaming files to one new name both found it free, and the later upload replaced the earlier's
+        (Bunny has no PUT that only makes a new file): that file was lost, its source deleted. Renames to one name go
+        one at a time."""
+        d = make(self)
+        put(d, "/a.txt", b"a")
+        put(d, "/b.txt", b"b")
+        real = BunnyStorageDriver._lookup
+        both = threading.Barrier(2)
+        refused = []
+
+        def lookup(driver, path):
+            found = real(driver, path)
+            if path == "/c.txt":
+                try:
+                    both.wait(timeout=0.5)  # until the other one has looked too, if it can
+                except threading.BrokenBarrierError:
+                    pass
+            return found
+
+        def rename(path):
+            try:
+                d.rename(path, "c.txt")
+            except AlreadyExists:
+                refused.append(path)
+
+        with mock.patch.object(BunnyStorageDriver, "_lookup", lookup):
+            threads = [threading.Thread(target=rename, args=(path,)) for path in ("/a.txt", "/b.txt")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(sorted(fake.files().values()), [b"a", b"b"])
+
 
 # --- names and paths --------------------------------------------------------------------------------
 
@@ -588,6 +628,64 @@ class ErrorTests(unittest.TestCase):
         with self.assertLogs("hfile.storage.bunny-storage", "DEBUG") as logs, self.assertRaises(AuthError):
             make(self, password="secret-password").list("/")
         self.assertNotIn("secret-password", "\n".join(logs.output))
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood."""
+        deep = b"[" * 20000 + b"]" * 20000
+        with self.assertRaises(BackendError):
+            mock_driver(self, lambda request: httpx.Response(200, content=deep)).list("/")
+
+
+def slowly(first=b""):
+    """The body of an answer a server drips: `first`, then a byte every 0.1 s for 10 s."""
+    yield first
+    for _ in range(100):
+        time.sleep(0.1)
+        yield b" "
+
+
+class DeadlineTests(unittest.TestCase):
+    """A call whose answer is read whole has http.CALL_SECONDS in all; an upload and a download take as long as their
+    bytes do, and the body of an error, or of an upload's answer, is read for http.DRAIN_SECONDS at most. Against a
+    server of `answer` (FakeServer), whose answers a test makes slow or long."""
+
+    def setUp(self):
+        self.answer = lambda request: Response(404, b'[{"HttpCode": 404, "Message": "Object Not Found"}]')
+        server = FakeServer(lambda request: self.answer(request)).start()
+        self.addCleanup(server.close)
+        self.d = make(self, attrs={"api_url": server.url})
+        self.started = time.monotonic()
+
+    def quick(self):
+        self.assertLess(time.monotonic() - self.started, 5)
+
+    def test_a_slow_listing(self):
+        self.answer = lambda request: Response(200, slowly(b"["), {"Transfer-Encoding": "chunked"})
+        with mock.patch.object(http, "CALL_SECONDS", 0.5), self.assertRaises(BackendError):
+            self.d.list("/")
+        self.quick()
+
+    def test_a_slow_answer_to_an_upload(self):
+        """Its bytes take as long as they do; its answer, which isn't needed, was read for as long as it was dripped."""
+        slow = lambda request: Response(201, slowly(b"{"), {"Transfer-Encoding": "chunked"}) if request.method == "PUT" else None
+        self.answer = lambda request: slow(request) or Response(404, b'[{"HttpCode": 404, "Message": "Object Not Found"}]')
+        with mock.patch.object(http, "DRAIN_SECONDS", 0.5):
+            put(self.d, "/a.txt", b"abc")
+        self.quick()
+
+    def test_a_slow_error_to_a_download(self):
+        """A download has no deadline: nor had the body of its error, read for as long as the server dripped it."""
+        self.answer = lambda request: Response(400, slowly(b'[{"Message": "Something"'), {"Transfer-Encoding": "chunked"})
+        with mock.patch.object(http, "DRAIN_SECONDS", 0.5), self.assertRaises(DriverError):
+            self.d.open_known("/a.bin", Entry("a.bin", "/a.bin", False, 3, None))
+        self.quick()
+
+    def test_a_long_answer(self):
+        body = LongBody(b"[")
+        self.answer = lambda request: Response(200, body, length=LONG)
+        with mock.patch.object(bunny, "MAX_LISTING", 1024 * 1024), self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertLess(body.sent, LONG // 4)
 
 
 # --- threads ----------------------------------------------------------------------------------------

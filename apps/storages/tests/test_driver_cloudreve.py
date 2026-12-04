@@ -8,13 +8,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import time
 import unittest
 import urllib.parse
 import uuid
+from unittest import mock
 
 import httpx
 
 from apps.storages import config
+from apps.storages.drivers import http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -26,6 +29,7 @@ from apps.storages.drivers.base import (
 )
 from apps.storages.drivers.cloudreve import CloudreveDriver
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_cloudreve import FakeCloudreve
 
 
@@ -53,6 +57,18 @@ class Stream(io.RawIOBase):
 
     def readinto(self, buffer):
         return self._raw.readinto(buffer)
+
+
+def slowly(first=b""):
+    """The body of an answer a server drips: `first`, then a byte every 0.1 s for 10 s."""
+    yield first
+    for _ in range(100):
+        time.sleep(0.1)
+        yield b" "
+
+
+def item(name):
+    return {"type": 0, "name": name, "size": 1, "updated_at": "2026-01-02T03:04:05Z"}
 
 
 class FakeMixin:
@@ -265,6 +281,43 @@ class CloudreveTests(FakeMixin, unittest.TestCase):
         self.assertEqual(self.names(d, "/big"), [f"f{n:03}.txt" for n in range(230)])
         self.assertEqual([query["page"] for query in queries(self.fake.routes("GET", "/file"))],
                          [[str(n)] for n in range(6)])
+
+    @staticmethod
+    def pages(page, asked):
+        """An answer for intercepting(): page(n) as the data of the nth page of a listing, each asked for with the query
+        put in `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if (request.method, request.path) != ("GET", "/api/v4/file"):
+                return None
+            asked.append(request.query)
+            data = page(len(asked)) if len(asked) < 50 else {"files": [], "pagination": {"is_cursor": True}}
+            return json_response({"code": 0, "data": data, "msg": ""})
+        return answer
+
+    def test_pages_that_go_round(self):
+        """A cursor given before, or a page of nothing new (Cloudreve ignoring the page asked for), ends a listing with
+        an error: it went on for 10,000 pages."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        for case, page in (("the same cursor", lambda n: {"files": [item(f"{n}.txt")],
+                                                          "pagination": {"is_cursor": True, "next_token": "same"}}),
+                           ("the same page", lambda n: {"files": [item("a.txt"), item("b.txt")],
+                                                        "pagination": {"page": n - 1, "page_size": 2, "total_items": 100}})):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    d.list("/")
+                self.assertEqual(len(asked), 2)
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver(driver_class=driver_class(max_pages=3))
+        d.list("/")  # logged in
+        asked = []
+        endless = self.pages(lambda n: {"files": [item(f"{n}.txt")], "pagination": {"is_cursor": True, "next_token": str(n)}},
+                             asked)  # new names, new cursors
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(len(asked), 3)
 
     def test_the_base_path(self):
         self.fake.put(self.email, "/in/a.txt", b"a")
@@ -486,6 +539,19 @@ class CloudreveTests(FakeMixin, unittest.TestCase):
         self.put(self.new_driver(), "/empty", b"")
         self.assertEqual(self.new_driver().timed_download_url("/empty", filename="empty"), (None, None))
 
+    def test_link_lifetimes_by_cloudreves_clock(self):
+        """Cloudreve gives a link's end by its own clock, which may be off from ours: it is measured against its
+        answer's Date header, as the tokens' ends are. By our clock a link of 120 s, Cloudreve's clock 10 minutes ahead,
+        was handed out again for 300 s, long after it had expired; 10 minutes behind, not at all."""
+        self.put(self.new_driver(), "/a.bin", b"abc")
+        self.fake.url_ttl = 120
+        for clock in (600.0, -600.0):
+            with self.subTest(clock=clock):
+                self.fake.clock = clock
+                self.fake.url_cache.clear()
+                _url, lasts = self.new_driver().timed_download_url("/a.bin", filename="a.bin")
+                self.assertAlmostEqual(lasts, 60, delta=2)  # a minute before it expires
+
     def test_empty_files(self):
         d = self.new_driver()
         self.put(d, "/uploaded", b"")
@@ -574,6 +640,67 @@ class CloudreveTests(FakeMixin, unittest.TestCase):
         self.fake.fail_status = 0
         with self.assertRaises(BackendError):  # not a Cloudreve site: the address answers a web page
             self.new_driver(url=self.fake.url + "/somewhere").list("/")
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all, its try again included: httpx only limits each read, so a server
+        answering slowly but steadily held the call (and the admin waiting on 测试连接) as long as it liked."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        answer = lambda request: (Response(200, slowly(b'{"code": 0, "data": {"files": ['),
+                                           {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if (request.method, request.path) == ("GET", "/api/v4/file") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_slow_refused_link(self):
+        """A link refused with JSON instead of the file: its words are read for http.DRAIN_SECONDS at most, as they
+        come in a download, which has no deadline."""
+        d = self.new_driver()
+        self.put(d, "/a.bin", b"abc")
+        answer = lambda request: (Response(200, slowly(b'{"code": 40020, "msg": "invalid sign"}'),
+                                           {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if request.path.startswith("/api/v4/file/content/") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "DRAIN_SECONDS", 0.5), \
+                self.assertRaises(DriverError):
+            read(d, "/a.bin")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end (a broken server, or a proxy before it) was
+        read into memory as long as it went on."""
+        d = self.new_driver()
+        d.list("/")  # logged in
+        body = LongBody(b'{"code": 0, "data": {"files": []}}')
+        answer = lambda request: (Response(200, body, {"Content-Type": "application/json"}, length=LONG)
+                                  if (request.method, request.path) == ("GET", "/api/v4/file") else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood, a listing's or
+        a refused link's."""
+        d = self.new_driver()
+        self.put(d, "/a.bin", b"abc")
+        deep = Response(200, b"[" * 20000 + b"]" * 20000, {"Content-Type": "application/json"})
+        for case, answers in (("a listing", lambda request: request.method == "GET" and request.path == "/api/v4/file"),
+                              ("a refused link", lambda request: request.path.startswith("/api/v4/file/content/"))):
+            with self.subTest(case), self.fake.server.intercepting(lambda request: deep if answers(request) else None):
+                with self.assertRaises(BackendError):
+                    read(d, "/a.bin") if case == "a refused link" else d.list("/")
+
+    def test_a_date_that_cant_be_read(self):
+        """A Date header email.utils can't read (OverflowError: the login was a 500) is no time: the tokens' ends are
+        measured by our clock then."""
+        d = self.new_driver()
+        unreadable = lambda handler, timestamp=None: "Fri, 31 Dec 2027 23:00:00 +99999999999999999999"
+        with mock.patch.object(self.fake.server._httpd.RequestHandlerClass, "date_time_string", unreadable):
+            self.assertEqual(self.names(d, "/"), [])
 
     # -- settings
 

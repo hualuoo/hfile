@@ -10,7 +10,8 @@ Paths
     folder (its 个人空间), user.myhome of user/view/options [source: app/controller/user/view.class.php], down to
     `base_path` (IdDriver). Listings are explorer/list/path, `page_size` a page while pageInfo.pageTotal says
     there are more [docs]; entries that aren't {source:ID}/ (the safe box, {block:safe}/, which the account's
-    folder lists [source: app/controller/explorer/listSafe.class.php]) are left out.
+    folder lists [source: app/controller/explorer/listSafe.class.php]) are left out. A listing asks for `max_pages`
+    pages at most, and a page of nothing new (KodBox giving one again) is an error (_cloud.Pages).
 
 Login
     user/index/loginSubmit with name and password gives the access token [docs], only while KodBox's login
@@ -25,14 +26,16 @@ Login
     autoCheck, user/index.class.php userDataInit]. "10002" from the login itself is a disabled account, and info
     "10011" a captcha it asks for [source: config/const.php, user/setting.class.php]. close() logs out
     (user/index/logout), so that an instance no longer used doesn't hold one of the account's places for the 4 hours
-    its session would last; best effort, briefly [source: user/index.class.php logout]. KodBox's cookies aren't
-    kept: the token is the only credential.
+    its session would last; best effort, logout_timeout seconds in all [source: user/index.class.php logout].
+    KodBox's cookies aren't kept: the token is the only credential.
 
 Requests
     Answers: {"code": true, "data": ..., "info": ...}, or code false with the message in data [docs], with HTTP
     200 either way [source: show_json, app/function/common.function.php]. The messages are in the language the
     call asks for [source: app/kod/I18n.class.php]: every call asks for zh-CN, whose texts tell NotFound,
-    AlreadyExists and refused names apart [source: config/i18n/zh-CN/index.php].
+    AlreadyExists and refused names apart [source: config/i18n/zh-CN/index.php]. A call has http.CALL_SECONDS in all,
+    its try again included, and its answer is read up to http.ANSWER_BYTES (http.fetch()); an upload's parts have no
+    deadline, as they take as long as their bytes do.
 
 Changes
     mkdir: explorer/index/mkdir with {source:PARENT}/name answers the new folder's path [docs]; KodBox keeps a
@@ -95,6 +98,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, BinaryIO, ClassVar
@@ -105,6 +109,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     TTLCache,
     as_int,
@@ -132,7 +138,6 @@ DENIED = ("1004", "1007")  # the info of "no permission" answers
 DEFAULT_HIDDEN = "Thumb.db,.DS_Store,.gitignore,.git,*.temp,*.tmp"  # pathHidden, when KodBox doesn't say
 SAMPLE, SAMPLES = 200, 50  # checkHashSimple: 50 samples of 200 bytes, and the last 200
 UPLOAD = "explorer/upload/fileUpload"
-ANSWER_LIMIT = 1024 * 1024  # bytes of a JSON answer read instead of a download
 _SOURCE = re.compile(r"\{source:([0-9]+)\}/?")
 _EXT = re.compile(r"[0-9a-zA-Z_\-]+")  # get_path_ext's extension
 
@@ -255,25 +260,13 @@ class _Part:
 
 def _api_answer(response: httpx.Response) -> dict[str, Any] | None:
     """The answer KodBox gave instead of a file (an error, an ended login), or None when it is the file: show_json's
-    JSON comes without a download's Content-Disposition, and with X-Request-Error when it refuses."""
+    JSON comes without a download's Content-Disposition, and with X-Request-Error when it refuses. Its first 64 KiB are
+    read, in 10 seconds at most (http.read_error()): a download has no deadline."""
     headers = response.headers
     json_answer = "json" in headers.get("content-type", "").lower() and "content-disposition" not in headers
     if response.status_code != 200 or not (json_answer or "x-request-error" in headers):
         return None
-    body = b""
-    try:
-        for chunk in response.iter_raw():
-            body += chunk
-            if len(body) > ANSWER_LIMIT:
-                break
-    except httpx.HTTPError as error:
-        raise transport_error(error, SERVICE) from None
-    finally:
-        response.close()
-    try:
-        answer = json.loads(body.decode("utf-8"))
-    except ValueError:
-        answer = None
+    answer = json_or_none(http.read_error(response))
     if not isinstance(answer, dict) or "code" not in answer:
         raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
     return answer
@@ -308,7 +301,7 @@ class KodBoxDriver(IdDriver):
 
     # Tuning; tests make them small.
     page_size: ClassVar[int] = 500
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: half a million items at 500 a page
     account_ttl: ClassVar[float] = 600.0  # seconds what user/view/options said is kept
     default_chunk: ClassVar[int] = 512 * 1024  # KodBox's own default, when it doesn't say
     token_lifetime: ClassVar[float] = 29 * 86400.0  # under the token's 30 days; its session may end sooner
@@ -328,8 +321,9 @@ class KodBoxDriver(IdDriver):
         token, self._session = self._session, None
         if token is not None:
             try:  # best effort: else the session ends by itself when it has been unused for 4 hours
-                self._http.post(self._url("user/index/logout"), data={"accessToken": token, "language": LANGUAGE},
-                                timeout=self.logout_timeout)
+                request = self._http.build_request("POST", self._url("user/index/logout"),
+                                                   data={"accessToken": token, "language": LANGUAGE})
+                http.fetch(self._http, request, service=SERVICE, ends=time.monotonic() + self.logout_timeout)
             except Exception as error:  # noqa: BLE001 - nothing is to be done about it now
                 self.log.debug("couldn't log out: %s", type(error).__name__)
         self._http.close()
@@ -353,7 +347,8 @@ class KodBoxDriver(IdDriver):
     def _log_in(self) -> tuple[str, float]:
         form = {"name": str(self.config.get("username") or "").strip(), "password": str(self.config.get("password") or ""),
                 "language": LANGUAGE}
-        answer = self._answer(self._send(self._http.build_request("POST", self._url("user/index/loginSubmit"), data=form)))
+        request = self._http.build_request("POST", self._url("user/index/loginSubmit"), data=form)
+        answer = self._answer(self._send(request, ends=time.monotonic() + http.CALL_SECONDS))
         if answer.get("code") is True:
             token = answer.get("info")
             if not isinstance(token, str) or not token:
@@ -374,9 +369,14 @@ class KodBoxDriver(IdDriver):
     def _url(self, route: str) -> str:
         return f"{self._root}/index.php?{route}"
 
-    def _send(self, request: httpx.Request, *, stream: bool = False, follow_redirects: bool = False) -> httpx.Response:
+    def _send(self, request: httpx.Request, *, ends: float | None = None, stream: bool = False,
+              follow_redirects: bool = False) -> httpx.Response:
+        """The answer to `request`: streamed (a download's), or read whole by `ends`, a time.monotonic() (http.fetch();
+        None: no deadline, for an upload's part, which takes as long as its bytes do)."""
         try:
-            return self._http.send(request, stream=stream, follow_redirects=follow_redirects)
+            if stream:
+                return self._http.send(request, stream=True, follow_redirects=follow_redirects)
+            return http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
 
@@ -402,8 +402,10 @@ class KodBoxDriver(IdDriver):
               timeout: httpx.Timeout | None = None) -> dict[str, Any]:
         """One call: its answer, when its code is true; else a DriverError. Logs in again once when KodBox says the
         call isn't logged in, or that it ended the session; an upload part is then sent again only when its data can
-        seek. `timeout`: the request's own, for the part that ends an upload."""
+        seek. `timeout`: the request's own, for the part that ends an upload. A call has http.CALL_SECONDS in all, its
+        try again included; an upload's part has no deadline."""
         extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        ends = time.monotonic() + http.CALL_SECONDS if part is None else None
         for attempt in range(2):
             token = self._tokens.get()
             form = {"accessToken": token, "language": LANGUAGE, **{key: str(value) for key, value in fields.items()}}
@@ -412,7 +414,7 @@ class KodBoxDriver(IdDriver):
             else:
                 content, headers = part.body(form)
                 request = self._http.build_request("POST", self._url(route), content=content, headers=headers, **extra)
-            answer = self._answer(self._send(request))
+            answer = self._answer(self._send(request, ends=ends))
             if (_signed_out(answer) or _ended(answer)) and not attempt:
                 # Its session ended: 4 hours unused, KodBox's were cleared, or KodBox signed it out (see the docstring).
                 self._tokens.invalidate(token)
@@ -502,7 +504,9 @@ class KodBoxDriver(IdDriver):
 
     def _fetch(self, folder_id: str) -> list[Node]:
         nodes: dict[str, Node] = {}  # by id: a page may repeat what the one before had
-        for page in range(1, self.max_pages + 1):
+        pages = Pages(SERVICE, self.max_pages)
+        page = 1
+        while True:
             try:
                 answer = self._post("explorer/list/path", {"path": _path(folder_id), "page": page, "pageNum": self.page_size})
             except NotFound:
@@ -513,14 +517,18 @@ class KodBoxDriver(IdDriver):
             current = _dict(data.get("current"))
             if _source_id(current.get("path")) not in (None, folder_id) or current.get("type", "folder") != "folder":
                 raise StaleFolder(folder_id)
+            listed: list[Node] = []
             for key in ("folderList", "fileList"):
-                for item in data.get(key) or []:
-                    node = _node(item)
-                    if node is not None:
-                        nodes[node.id] = node
+                items = data.get(key) or []
+                if not isinstance(items, list):
+                    raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
+                listed += [node for node in map(_node, items) if node is not None]
+            nodes.update((node.id, node) for node in listed)
             if page >= (as_int(_dict(data.get("pageInfo")).get("pageTotal")) or 1):
                 return list(nodes.values())
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            page += 1
+            # The next page, unless KodBox would go round without end: a page of nothing new, one it gives again.
+            pages.next_page(page, [node.id for node in listed])
 
     def _create_node(self, parent_id: str, name: str) -> Node:
         self._check_name(name, is_dir=True)
