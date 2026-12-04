@@ -5,14 +5,17 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_cnb_re
 
 from __future__ import annotations
 
+import time
 import unittest
+from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import github_releases
-from apps.storages.drivers.base import AuthError, NotFound
+from apps.storages.drivers import github_releases, http
+from apps.storages.drivers.base import AuthError, BackendError, NotFound
 from apps.storages.drivers.cnb_releases import CNBReleasesDriver
 from apps.storages.tests.contract import READ_ONLY_TREE, ReadOnlyContract
+from apps.storages.tests.fake_cloud_http import Response, json_response
 from apps.storages.tests.fake_cnb import FakeCNB
 
 # READ_ONLY_TREE as CNB can have it: the latest release of five repositories (two of them in a group), shown at
@@ -136,6 +139,39 @@ class CNBReleasesTests(FakeMixin, unittest.TestCase):
         d = self.new_driver("o/r")
         self.assertEqual([e.name for e in d.list("/")], ["cli.tar.gz"])
         self.assertEqual(d.open("/cli.tar.gz").read(), b"two")
+
+    def test_a_slow_answer(self):
+        """A call of the API has http.CALL_SECONDS in all (GitHub Releases' _get): httpx only limits each read, so CNB
+        answering slowly but steadily held the call (and the admin waiting on 测试连接) as long as it liked."""
+        self.fake.add_repo("o/r")
+
+        def slow():
+            yield b'{"tag_name": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {"Content-Type": "application/json", "Transfer-Encoding": "chunked"})
+                                  if request.path.endswith("/-/releases/latest") else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver("o/r").list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_assets_that_arent_a_list(self):
+        """GitHub Releases' reading of a release: assets that aren't a list (a TypeError, a 500 at the site) are none."""
+        self.fake.add_repo("o/r")
+        for assets in (5, True):
+            answer = lambda request, assets=assets: (json_response({"tag_name": "v1", "draft": False, "assets": assets})
+                                                     if request.path.endswith("/-/releases/latest") else None)
+            with self.subTest(assets=assets), self.fake.server.intercepting(answer):
+                self.assertEqual(self.new_driver("o/r").list("/"), [])
+
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made every
+        request fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        self.assertEqual(list(CNBReleasesDriver.validate_config({"repositories": "o/r", "token": "令牌"})), ["token"])
 
 
 if __name__ == "__main__":

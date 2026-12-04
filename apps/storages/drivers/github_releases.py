@@ -13,7 +13,9 @@ Paths
 Requests
     The REST API at `api_root`, with GitHub's JSON media type and API version; with a `token`, as
     "Authorization: Bearer". Releases come from /repos/{owner}/{repo}/releases/latest, or with all_releases
-    from /releases, 100 a page following the Link header, at most `max_pages` pages (the newest releases).
+    from /releases, 100 a page following the Link header (to a page of `api_root`'s host only: the token goes
+    with it), at most `max_pages` pages (the newest releases); releases that aren't JSON (a proxy's page) are
+    an error. A call has http.CALL_SECONDS in all, and its answer is read up to http.ANSWER_BYTES (http.fetch()).
     Answers are cached for `cache_ttl` seconds: without a token GitHub allows 60 requests an hour per IP
     address, with one 5,000. When GitHub says a rate limit is reached (403 or 429 with x-ratelimit-remaining
     0, a Retry-After, or a secondary limit's message), the storage asks the API nothing more until it may
@@ -48,7 +50,19 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
-from ._cloud import TTLCache, as_int, json_or_none, parse_time, range_header, response_stream, short, transport_error, usable_name
+from ._cloud import (
+    TTLCache,
+    as_int,
+    check_header,
+    json_or_none,
+    origin,
+    parse_time,
+    range_header,
+    response_stream,
+    short,
+    transport_error,
+    usable_name,
+)
 from .base import (
     AuthError,
     BackendError,
@@ -140,7 +154,8 @@ def _release(item: Any) -> _Release | None:
     if not isinstance(tag, str) or not tag:
         return None
     assets: dict[str, _Asset] = {}
-    for raw in item.get("assets") or []:
+    listed = item.get("assets")
+    for raw in listed if isinstance(listed, list) else []:  # a number or true is no files: iterated, it was a 500
         if not isinstance(raw, dict):
             continue
         name, asset_id = raw.get("name"), as_int(raw.get("id"))
@@ -216,6 +231,8 @@ class GitHubReleasesDriver(StorageDriver):
         mirror = str(config.get("download_mirror") or "").strip()
         if mirror and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", mirror):
             errors["download_mirror"] = gettext("The download mirror should be an http:// or https:// address.")
+        if (message := check_header(str(config.get("token") or "").strip(), gettext("Token"))):  # in a header
+            errors["token"] = message
         return errors
 
     # -- requests
@@ -241,11 +258,10 @@ class GitHubReleasesDriver(StorageDriver):
             return None
         seconds, reset = found
         if reset is not None:
-            moment = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).strftime("%H:%M")
             text = (gettext("GitHub's rate limit for this token is used up until %(time)s (UTC). Please try again then.")
                     if self._token else
                     gettext("GitHub's rate limit is reached until %(time)s (UTC). A token raises it from 60 to 5,000 requests an hour."))
-            error = BackendError(text % {"time": moment})
+            error = BackendError(text % {"time": reset.strftime("%H:%M")})
         else:
             error = BackendError(gettext("GitHub is holding back the requests of this storage for now. Please try again "
                                          "in %(seconds)s seconds.") % {"seconds": int(seconds)})
@@ -276,11 +292,13 @@ class GitHubReleasesDriver(StorageDriver):
         return BackendError(gettext("GitHub failed%(detail)s. Please try again later.") % {"detail": detail})
 
     def _get(self, url: str, mount: _Mount | None, params: Mapping[str, Any] | None = None) -> httpx.Response:
-        """A GET of the API that answered 200 (the answer read); DriverError otherwise, and BackendError without asking
-        while GitHub's rate limit holds."""
+        """A GET of the API that answered 200 (the answer read, by http.fetch(): in http.CALL_SECONDS, at most
+        http.ANSWER_BYTES of it); DriverError otherwise, and BackendError without asking while GitHub's rate limit
+        holds."""
         self._not_held()
         try:
-            response = self._http.get(url, params=params, headers=self._headers())
+            response = http.fetch(self._http, self._http.build_request("GET", url, params=params, headers=self._headers()),
+                                  service=self.service)
         except httpx.HTTPError as error:
             raise transport_error(error, self.service) from None
         if response.status_code != 200:
@@ -295,10 +313,13 @@ class GitHubReleasesDriver(StorageDriver):
         base = f"{self.api_root}/repos/{mount.owner}/{mount.repo}"
         if not self._all:
             try:
-                answers = [self._get(base + "/releases/latest", None).json()]
+                latest = json_or_none(self._get(base + "/releases/latest", None))
             except NotFound:  # no release yet (or no such repository: told apart below)
                 self._get(base, mount)
-                answers = []
+                latest = {}
+            if not isinstance(latest, dict):  # a page in the way (a captive portal's, with 200): it was a 500
+                raise BackendError(gettext("The answer from GitHub couldn't be understood. Please try again later."))
+            answers = [latest]
         else:
             answers, url, params = [], base + "/releases", {"per_page": 100}
             for _ in range(self.max_pages):
@@ -310,6 +331,8 @@ class GitHubReleasesDriver(StorageDriver):
                 found = _NEXT.search(response.headers.get("link", ""))
                 if found is None:
                     break
+                if origin(found.group(1)) != origin(self.api_root):  # the token goes with it: to the API only
+                    raise BackendError(gettext("The answer from GitHub couldn't be understood. Please try again later."))
                 url, params = found.group(1), None
         releases = [release for release in map(_release, answers) if release is not None]
         self._cache.put(key, releases)

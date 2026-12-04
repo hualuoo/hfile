@@ -11,7 +11,8 @@ Paths
     db/migrations/000001_init.sql]), and a call about it leaves the optional parentId out [docs]. Paths are found by
     listing from the root down to `base_path` (IdDriver). A listing is GET /files with parentId, `page_size` (at most
     500) a page, following nextCursor [docs], which Teldrive gives while a page is full [source: ListFiles in
-    internal/api/handler_core.go]. A folder that was trashed or is gone answers 404 [source: ResolveAccessMany in
+    internal/api/handler_core.go], at most `max_pages` pages; a cursor given before, or a page of nothing new, is an
+    error (_cloud.Pages). A folder that was trashed or is gone answers 404 [source: ResolveAccessMany in
     internal/shares/service.go]. Names are unique in a folder as they are spelled: case counts [source:
     db/migrations/000007_remove_normalized_names.sql].
 
@@ -28,7 +29,9 @@ Requests
     its Telegram channel full or unhealthy), upload_name_conflict 409, invalid_request 400 or 422, internal_error
     500, service_unavailable 503 [source: internal/api/support.go]. The calls that make something need an
     Idempotency-Key header, a UUID of the caller's [docs] (a new one for each call here); without one Teldrive
-    answers 400 [source: the generated internal/api/gen].
+    answers 400 [source: the generated internal/api/gen]. A call has http.CALL_SECONDS in all, and its answer is
+    read up to http.ANSWER_BYTES (http.fetch()); an upload's part and a copy have no deadline (see Changes and
+    Uploads).
 
 Changes
     mkdir: POST /folders; rename: PATCH /files/{id}; move: POST /files/{id}/move; copy: POST /files/{id}/copy. A
@@ -85,6 +88,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping
@@ -95,7 +99,21 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy
 
 from . import filetypes, http
-from ._cloud import as_int, exact_body, json_or_none, parse_time, range_header, redirected, response_stream, short, transport_error, usable_name
+from ._cloud import (
+    MAX_PAGES,
+    Pages,
+    as_int,
+    check_header,
+    exact_body,
+    json_or_none,
+    parse_time,
+    range_header,
+    redirected,
+    response_stream,
+    short,
+    transport_error,
+    usable_name,
+)
 from ._ids import IdDriver, Node, StaleFolder
 from .base import AlreadyExists, AuthError, BackendError, DriverError, NotFound, Param, ReadStream
 
@@ -165,7 +183,7 @@ class TeldriveDriver(IdDriver):
 
     # Tuning; tests make them small.
     page_size: ClassVar[int] = 500  # the most a listing takes
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: half a million entries
     copy_timeout: ClassVar[float] = 600.0  # seconds to wait for a copy's answer
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
@@ -189,24 +207,31 @@ class TeldriveDriver(IdDriver):
             url = None
         if url is None or url.scheme not in ("http", "https") or not url.host:
             errors["url"] = gettext("The address should start with http:// or https://, like https://drive.example.com.")
-        if not str(config.get("api_key") or "").isascii():  # it goes in a header, which takes ASCII only
+        if check_header(str(config.get("api_key") or "").strip(), gettext("API key")):  # in a header: ASCII only
             errors["api_key"] = gettext("A Teldrive API key has only ASCII letters, digits and symbols. Please copy it again from Teldrive.")
         return errors
 
     # -- requests
 
     def _send(self, method: str, path: str, *, idempotent: bool = False, stream: bool = False,
-              timeout: float | None = None, taken: bool = True, **kwargs: Any) -> httpx.Response:
+              timeout: float | None = None, takes_long: bool = False, taken: bool = True, **kwargs: Any) -> httpx.Response:
         """A call of the API (`path` below /api/v1) with the key in its header: the answer when it succeeded, else
         _failure()'s DriverError. `idempotent`: the call needs an Idempotency-Key, a new UUID; `taken`: whether a
-        409 conflict means a name is taken."""
+        409 conflict means a name is taken. An answer that isn't `stream`ed is read whole (http.fetch()), in
+        http.CALL_SECONDS; but an upload's part (`content`) takes as long as its bytes do, and a call that
+        `takes_long` (a copy) as long as Teldrive works on it before it answers."""
         headers = {"X-Api-Key": self._key, **kwargs.pop("headers", {})}
         if idempotent:
             headers["Idempotency-Key"] = str(uuid.uuid4())
         if timeout is not None:
             kwargs["timeout"] = httpx.Timeout(timeout, connect=http.CONNECT_TIMEOUT)
         try:
-            response = self._http.send(self._http.build_request(method, self._api + path, headers=headers, **kwargs), stream=stream)
+            request = self._http.build_request(method, self._api + path, headers=headers, **kwargs)
+            if stream:
+                response = self._http.send(request, stream=True)
+            else:
+                ends = None if takes_long or "content" in kwargs else time.monotonic() + http.CALL_SECONDS
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         if response.is_success:
@@ -253,7 +278,8 @@ class TeldriveDriver(IdDriver):
     def _fetch(self, folder_id: str) -> list[Node]:
         query: dict[str, Any] = {"limit": self.page_size, **_parent(folder_id)}
         nodes: dict[str, Node] = {}  # by id: an entry renamed between two pages comes twice
-        for _ in range(self.max_pages):
+        pages = Pages(SERVICE, self.max_pages)
+        while True:
             try:
                 answer = self._json("GET", "/files", params=query)
             except NotFound:
@@ -271,8 +297,9 @@ class TeldriveDriver(IdDriver):
             cursor = answer.get("nextCursor")
             if not isinstance(cursor, str) or not cursor:
                 return list(nodes.values())
+            # The next page, unless Teldrive would go round without end: a cursor it gave before, a page of nothing new.
+            pages.next_page(cursor, [item.get("id") for item in items if isinstance(item, dict)])
             query = {**query, "cursor": cursor}
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
 
     def _create_node(self, parent_id: str, name: str) -> Node:
         made = _to_node(self._json("POST", "/folders", json={"name": name, "conflictPolicy": "fail", **_parent(parent_id)},
@@ -291,8 +318,9 @@ class TeldriveDriver(IdDriver):
         self._send("POST", f"/files/{node.id}/move", json={"conflictPolicy": "fail", **_parent(target_id)}, idempotent=True)
 
     def _copy_node(self, node: Node, target_id: str) -> Node | None:
+        # Without a deadline: Teldrive copies the files' Telegram messages before it answers (Changes).
         return _to_node(self._json("POST", f"/files/{node.id}/copy", json={"conflictPolicy": "fail", **_parent(target_id)},
-                                   idempotent=True, timeout=self.copy_timeout))
+                                   idempotent=True, timeout=self.copy_timeout, takes_long=True))
 
     def _abort(self, upload_id: str) -> None:
         """Abort an upload session that failed: Teldrive deletes the parts it has from Telegram."""

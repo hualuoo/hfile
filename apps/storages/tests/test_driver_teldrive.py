@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import os
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -18,7 +19,7 @@ from apps.storages.drivers import http
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, NotFound
 from apps.storages.drivers.teldrive import MIB, ROOT, TeldriveDriver
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_teldrive import FakeTeldrive
 
 JSON = {"Content-Type": "application/json"}
@@ -396,8 +397,9 @@ class TeldriveTests(FakeMixin, unittest.TestCase):
 
     def test_a_redirect(self):
         d = self.new_driver()
-        response = httpx.Response(302, headers={"Location": "https://login.example.com/"})
-        with mock.patch.object(d._http, "send", return_value=response):
+        redirect = lambda request: (Response(302, b"", {"Location": "https://login.example.com/"})
+                                    if request.path.startswith("/api/") else None)
+        with self.fake.server.intercepting(redirect):
             with self.assertRaises(BackendError):
                 d.list("/")
 
@@ -410,6 +412,8 @@ class TeldriveTests(FakeMixin, unittest.TestCase):
         self.assertIn("url", check({"url": "ftp://drive.example.com", "api_key": "tdk_abc"}))
         self.assertIn("base_path", check({"url": "https://drive.example.com", "api_key": "k", "base_path": "/a/../b"}))
         self.assertIn("api_key", check({"url": "https://drive.example.com", "api_key": "tdk_ab\u200bc"}))  # pasted with a zero-width space
+        self.assertIn("api_key", check({"url": "https://drive.example.com", "api_key": "tdk_ab\nc"}))  # nor can a header have this
+        self.assertEqual(check({"url": "https://drive.example.com", "api_key": " tdk_abc\n"}), {})  # used stripped
         d = TeldriveDriver({"url": " https://drive.example.com/td/ ", "api_key": " tdk_abc "})
         self.addCleanup(d.close)
         self.assertEqual((d._api, d._key), ("https://drive.example.com/td/api/v1", "tdk_abc"))
@@ -438,6 +442,96 @@ class TeldriveTests(FakeMixin, unittest.TestCase):
         with self.fake.server.intercepting(answer), self.assertRaisesRegex(DriverError, "the file is locked"):
             d.open("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    @staticmethod
+    def listing(answer):
+        """An answer for intercepting(): answer(request) to the listing requests (GET /files)."""
+        return lambda request: answer(request) if request.method == "GET" and request.path == "/api/v1/files" else None
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all: httpx only limits each read, so a Teldrive (its address an admin's)
+        answering slowly but steadily held the call, and the admin waiting on 测试连接, as long as it liked."""
+        def slow():
+            yield b'{"items": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = self.listing(lambda request: Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"}))
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_calls_that_take_long(self):
+        """Not an upload's part, which takes as long as its bytes do, nor a copy, which Teldrive makes in Telegram
+        before it answers (copy_timeout for each read): they have no deadline."""
+        d = self.new_driver()
+
+        def late(request):
+            if request.method == "PUT" or request.path.endswith("/copy"):
+                time.sleep(1)
+                return self.fake.handle(request)
+            return None
+
+        with self.fake.server.intercepting(late), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            self.put(d, "/a.bin", b"abc")
+            d.mkdir("/b")
+            d.copy("/a.bin", "/b")
+        self.assertEqual(read(d, "/b/a.bin"), b"abc")
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        body = LongBody(b'{"items": []}')
+        with self.fake.server.intercepting(self.listing(lambda request: Response(200, body, JSON, length=LONG))), \
+                mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    @staticmethod
+    def item(n: int) -> dict:
+        return {"id": str(uuid.UUID(int=n)), "name": f"{n}.txt", "kind": "file", "size": 1}
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the nth page of a listing, each asked for with the cursor put in
+        `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            asked.append(request.arg("cursor"))
+            return json_response(page(len(asked)) if len(asked) < 50 else {"items": []})
+        return self.listing(answer)
+
+    def test_pages_that_go_round(self):
+        """A cursor given before, or a page of nothing new (a server ignoring the cursor), ends a listing with an
+        error: it went on for 10,000 pages."""
+        for case, page in (("the same cursor", lambda n: {"items": [self.item(n)], "nextCursor": "same"}),
+                           ("the same page", lambda n: {"items": [self.item(1), self.item(2)], "nextCursor": str(n)})):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    self.new_driver().list("/")
+                self.assertEqual(len(asked), 2)
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver()
+        d.max_pages = 3
+        asked = []
+        endless = self.pages(lambda n: {"items": [self.item(n)], "nextCursor": str(n)}, asked)  # new names, new cursors
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, [None, "1", "2"])
+
+    def test_numbers_and_json_that_cant_be_read(self):
+        """int() refuses more than 4300 digits (ValueError), json gives up on JSON nested too deeply (RecursionError):
+        both were a 500 at the site. A size of more digits than a 64-bit number has isn't known; such JSON is an answer
+        that can't be understood."""
+        huge = {**self.item(1), "name": "big.bin", "size": "9" * 5000}
+        with self.fake.server.intercepting(self.listing(lambda request: json_response({"items": [huge]}))):
+            self.assertEqual([(entry.name, entry.size) for entry in self.new_driver().list("/")], [("big.bin", None)])
+        deep = self.listing(lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON))
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            self.new_driver().list("/")
 
 
 if __name__ == "__main__":

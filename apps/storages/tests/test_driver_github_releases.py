@@ -5,14 +5,17 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_github
 
 from __future__ import annotations
 
+import json
+import time
 import unittest
+from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import github_releases
+from apps.storages.drivers import github_releases, http
 from apps.storages.drivers.base import AuthError, BackendError, NotADirectory, NotFound
 from apps.storages.tests.contract import READ_ONLY_TREE, ReadOnlyContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_github import FakeGitHub
 
 JSON = {"Content-Type": "application/json"}
@@ -199,6 +202,15 @@ class GitHubReleasesTests(FakeMixin, unittest.TestCase):
         self.assertIn("00:00", caught.exception.message)
         self.assertNotIn("60", caught.exception.message)  # it has a token: no word of getting one
 
+    def test_a_reset_time_out_of_range(self):
+        """x-ratelimit-reset is a Unix time: one past the year 9999 made datetime raise ValueError (OverflowError or
+        OSError elsewhere), a 500 at the site. GitHub is let be a minute then, as when it gives no time."""
+        answer = lambda request: Response(403, b'{"message": "API rate limit exceeded"}',
+                                          {**JSON, "x-ratelimit-remaining": "0", "x-ratelimit-reset": "99999999999999"})
+        with self.fake.api.intercepting(answer), self.assertRaises(BackendError) as caught:
+            self.new_driver("o/r").list("/")
+        self.assertIn("60", caught.exception.message)
+
     def test_public_files_are_read_from_their_download_links(self):
         """A public repository's file is read from its browser_download_url (github.com, not the REST API: none of the 60
         requests an hour without a token), not through download_mirror, which is for browsers."""
@@ -238,6 +250,75 @@ class GitHubReleasesTests(FakeMixin, unittest.TestCase):
         with self.fake.api.intercepting(answer), self.assertRaisesRegex(BackendError, "the asset store failed"):
             self.new_driver("o/p", token=self.fake.token).open("/secret.bin")
         self.assertLess(body.sent, LONG // 4)
+
+    def test_a_slow_answer(self):
+        """A call of the API has http.CALL_SECONDS in all: httpx only limits each read, so GitHub answering slowly but
+        steadily held the call (and the admin waiting on 测试连接) as long as it liked."""
+        def slow():
+            yield b'{"tag_name": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path.endswith("/releases/latest") else None)
+        started = time.monotonic()
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver("o/r").list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end (a broken proxy before GitHub) was read
+        into memory as long as it went on."""
+        body = LongBody(b'{"tag_name": "v1", "assets": []}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path.endswith("/releases/latest") else None
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.new_driver("o/r").list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_answers_that_cant_be_read(self):
+        """A latest release that isn't a JSON object (a captive portal's page answered with 200), or JSON nested too
+        deeply, was a 500 at the site (JSONDecodeError, RecursionError) or no release: an answer that can't be
+        understood. Assets that aren't a list (a TypeError, a 500) are none; a size of more digits than a 64-bit number
+        has isn't known."""
+        for body in (b"<html>Log in to the network</html>", b"[" * 20000 + b"]" * 20000, b'"v1"'):
+            answer = lambda request, body=body: Response(200, body, JSON) if request.path.endswith("/releases/latest") else None
+            with self.subTest(body=body[:20]), self.fake.api.intercepting(answer), self.assertRaises(BackendError):
+                self.new_driver("o/r").list("/")
+        for assets in (5, True):
+            answer = lambda request, assets=assets: (json_response({"tag_name": "v1", "draft": False, "assets": assets})
+                                                     if request.path.endswith("/releases/latest") else None)
+            with self.subTest(assets=assets), self.fake.api.intercepting(answer):
+                self.assertEqual(self.new_driver("o/r").list("/"), [])
+        self.fake.add_release("o", "r", "v1", {"a.txt": b"a"})
+
+        def huge_size(request):
+            if request.path.endswith("/releases/latest"):
+                release = json.loads(self.fake.handle_api(request).body)
+                release["assets"][0]["size"] = "1" * 5000
+                return json_response(release)
+            return None
+
+        with self.fake.api.intercepting(huge_size):
+            self.assertEqual([(entry.name, entry.size) for entry in self.new_driver("o/r").list("/")], [("a.txt", None)])
+
+    def test_pagination_rejects_an_unexpected_origin(self):
+        driver = self.new_driver("o/r", all_releases=True)
+        page = httpx.Response(200, json=[], headers={"Link": '<https://other.invalid/page>; rel="next"'})
+        with mock.patch.object(driver, "_get", return_value=page) as get:
+            with self.assertRaises(BackendError):
+                driver.list("/")
+        get.assert_called_once()
+
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made every
+        request fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        check = github_releases.GitHubReleasesDriver.validate_config
+        self.assertEqual(list(check({"repositories": "o/r", "token": "ｇｈｐ_令牌"})), ["token"])
+        self.assertEqual(check({"repositories": "o/r", "token": " ghp_abc "}), {})  # used stripped
+        self.assertEqual(check({"repositories": "o/r"}), {})  # none: public repositories only
 
 
 if __name__ == "__main__":

@@ -8171,7 +8171,6 @@ msgstr "%(service)s 返回的数据看不懂，请稍后再试。"
 
 #: apps/storages/drivers/_cloud.py apps/storages/drivers/cloudreve.py
 #: apps/storages/drivers/emby.py apps/storages/drivers/kodbox.py
-#: apps/storages/drivers/teldrive.py
 #, python-format
 msgid "The file list from %(service)s never ends. Please try again later."
 msgstr "%(service)s 的文件列表一直翻不完，请稍后再试。"
@@ -11936,7 +11935,7 @@ msgstr "%(service)s 的名字不能以 ~$ 开头。"
 msgid "Names in %(service)s can't contain _vti_."
 msgstr "%(service)s 的名字里不能有 _vti_。"
 
-#: apps/storages/drivers/microsoft.py apps/storages/drivers/onedrive_share.py
+#: apps/storages/drivers/microsoft.py
 #, python-format
 msgid "%(service)s repeated a page address."
 msgstr "%(service)s 的分页地址重复了。"

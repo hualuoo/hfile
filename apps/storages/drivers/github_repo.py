@@ -40,7 +40,8 @@ Requests
     The REST API at `api_root`, or `api_url` (GitHub Enterprise Server's https://host/api/v3), with GitHub's JSON
     media type, API version 2022-11-28 and "Authorization: Bearer <token>". A token that may only read gets 403
     "Resource not accessible by personal access token" (or 404) on a change, which is told apart from a refused
-    token (401).
+    token (401). A call has http.CALL_SECONDS in all, and its answer is read up to http.ANSWER_BYTES (http.fetch());
+    the upload of a blob has no deadline, as it takes as long as its bytes do.
 
 Changes
     Each is one commit: for an upload a blob (POST git/blobs, base64 in a JSON body streamed with its exact length),
@@ -94,7 +95,7 @@ import httpx
 from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
-from ._cloud import RateLimiter, TTLCache, as_int, exact_body, json_or_none, response_stream, short, transport_error, usable_name
+from ._cloud import RateLimiter, TTLCache, as_int, check_header, exact_body, json_or_none, response_stream, short, transport_error, usable_name
 from .base import (
     AlreadyExists,
     AuthError,
@@ -203,12 +204,13 @@ class _Trees:
                 self._entries -= max(len(dropped), 1)
 
 
-def _limit_wait(response: httpx.Response, message: str) -> tuple[float, int | None] | None:
+def _limit_wait(response: httpx.Response, message: str) -> tuple[float, datetime.datetime | None] | None:
     """When GitHub's answer says a rate limit is reached (403 or 429 with x-ratelimit-remaining 0, a retry-after, or a
-    secondary limit's message `message`): the seconds not to ask GitHub anything, and the Unix time its primary limit
+    secondary limit's message `message`): the seconds not to ask GitHub anything, and the time (UTC) its primary limit
     resets when that one is used up (else None). None when no limit is reached. GitHub's rule
     (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api): wait the retry-after, else until
-    x-ratelimit-reset when none are left (a minute at least), else a minute."""
+    x-ratelimit-reset when none are left (a minute at least), else a minute. A reset that is no time datetime can
+    have (past the year 9999) is taken as none: it was a 500 at the site."""
     status, headers = response.status_code, response.headers
     remaining = headers.get("x-ratelimit-remaining")
     if not (status == 429 or (status == 403 and (remaining == "0" or "retry-after" in headers
@@ -216,7 +218,11 @@ def _limit_wait(response: httpx.Response, message: str) -> tuple[float, int | No
         return None
     wait, reset = as_int(headers.get("retry-after")), as_int(headers.get("x-ratelimit-reset"))
     if wait is None and remaining == "0" and reset:
-        return max(reset - time.time(), 60.0), reset
+        try:
+            moment = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):  # OSError: Windows' range is smaller
+            return 60.0, None
+        return max(reset - time.time(), 60.0), moment
     return (float(wait) if wait is not None and wait > 0 else 60.0), None
 
 
@@ -312,13 +318,17 @@ class GitHubRepoDriver(StorageDriver):
         api = str(config.get("api_url") or "").strip()
         if api and not _API_URL.fullmatch(api):
             errors["api_url"] = gettext("The API address should start with http:// or https://, like https://github.example.com/api/v3.")
+        if (message := check_header(str(config.get("token") or "").strip(), gettext("Token"))):  # in a header
+            errors["token"] = message
         return errors
 
     # -- requests
 
     def _send(self, method: str, url: str, *, accept: str = JSON_TYPE, json: Any = None, content: Any = None,
               extra: Mapping[str, str] | None = None, stream: bool = False) -> httpx.Response:
-        """A request of the API with the token. BackendError while GitHub's rate limit holds."""
+        """A request of the API with the token. BackendError while GitHub's rate limit holds. An answer that isn't
+        `stream`ed is read whole (http.fetch()), in http.CALL_SECONDS; but an upload (`content`, a blob's bytes) takes
+        as long as its bytes do."""
         with self._lock:
             held = self._held
         if held is not None and time.monotonic() < held[0]:
@@ -328,8 +338,11 @@ class GitHubRepoDriver(StorageDriver):
         headers = {"Accept": accept, "X-GitHub-Api-Version": API_VERSION, "Authorization": f"Bearer {self._token}",
                    **(extra or {})}
         try:
-            return self._http.send(self._http.build_request(method, url, headers=headers, json=json, content=content),
-                                   stream=stream)
+            request = self._http.build_request(method, url, headers=headers, json=json, content=content)
+            if stream:
+                return self._http.send(request, stream=True)
+            return http.fetch(self._http, request, service=SERVICE,
+                              ends=None if content is not None else time.monotonic() + http.CALL_SECONDS)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
 
@@ -388,9 +401,8 @@ class GitHubRepoDriver(StorageDriver):
             return None
         seconds, reset = found
         if reset is not None:
-            moment = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).strftime("%H:%M")
             error = BackendError(gettext("GitHub's rate limit for this token is used up until %(time)s (UTC). Please "
-                                         "try again then.") % {"time": moment})
+                                         "try again then.") % {"time": reset.strftime("%H:%M")})
         else:
             error = BackendError(gettext("GitHub is holding back the requests of this storage for now. Please try again "
                                          "in %(seconds)s seconds.") % {"seconds": int(seconds)})

@@ -6,17 +6,27 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_onedri
 
 from __future__ import annotations
 
+import json
+import time
 import unittest
+from unittest import mock
 
 import httpx
 
+from apps.storages.drivers import http
 from apps.storages.drivers.base import AuthError, BackendError, DriverError, NotADirectory, NotFound
 from apps.storages.drivers.onedrive_share import OneDriveShareDriver
 from apps.storages.tests.contract import EMPTY_FOLDER, READ_ONLY_TREE, ReadOnlyContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_onedrive_share import FakeOneDriveShare
 
 JSON = {"Content-Type": "application/json"}
+
+
+def row(n: int) -> dict:
+    """A file's row of a listing, as SharePoint gives it."""
+    return {"FileLeafRef": f"{n}.txt", "FSObjType": "0", "File_x0020_Size": "1",
+            "UniqueId": "{%08d-2222-3333-4444-555555555555}" % n}
 
 
 class FakeMixin:
@@ -228,6 +238,93 @@ class OneDriveShareTests(FakeMixin, unittest.TestCase):
         with self.fake.server.intercepting(answer), self.assertRaisesRegex(DriverError, "the item is checked out"):
             self.new_driver().open("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    @staticmethod
+    def listing(answer):
+        """An answer for intercepting(): answer(request) to the listing requests (RenderListDataAsStream)."""
+        return lambda request: answer(request) if request.path.endswith("/RenderListDataAsStream") else None
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, a try after a short Retry-After included: httpx only limits each read,
+        so SharePoint (or a proxy before it) answering slowly but steadily held the call, and the admin waiting on
+        测试连接, as long as it liked."""
+        def slow():
+            yield b'{"Row": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = self.listing(lambda request: Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"}))
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        body = LongBody(b'{"Row": []}')
+        with self.fake.server.intercepting(self.listing(lambda request: Response(200, body, JSON, length=LONG))), \
+                mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the nth page of a listing, each asked for with the PageFirstRow put
+        in `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            asked.append(request.arg("PageFirstRow"))
+            return json_response(page(len(asked)) if len(asked) < 50 else {"Row": []})
+        return self.listing(answer)
+
+    def test_pages_that_go_round(self):
+        """A NextHref given before (it was only told after going round), or a page of nothing new (SharePoint
+        ignoring where the page starts), ends a listing with an error: it went on without end."""
+        for case, page in (("the same address", lambda n: {"Row": [row(n)], "NextHref": "?Paged=TRUE&PageFirstRow=2"}),
+                           ("the same page", lambda n: {"Row": [row(1), row(2)], "NextHref": f"?Paged=TRUE&PageFirstRow={n + 1}"})):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    self.new_driver().list("/")
+                self.assertEqual(len(asked), 2)
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver()
+        d.max_pages = 3
+        asked = []
+        endless = self.pages(lambda n: {"Row": [row(n)], "NextHref": f"?Paged=TRUE&PageFirstRow={n + 1}"}, asked)
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, [None, "2", "3"])
+
+    def test_digest_lifetimes(self):
+        """FormDigestTimeoutSeconds, how long a session is kept, is taken within a minute and a day: one of 400 digits
+        made float() raise OverflowError (a 500), one below nothing had the link opened again for every call."""
+        for lifetime in (10 ** 400, -1000):
+            def answer(request, lifetime=lifetime):
+                if not request.path.endswith("/_api/contextinfo"):
+                    return None
+                info = json.loads(self.fake.handle(request).body)
+                return json_response({**info, "FormDigestTimeoutSeconds": lifetime})
+
+            with self.subTest(digits=len(str(lifetime))), self.fake.server.intercepting(answer):
+                before = len(self.calls(self.fake.link_path))
+                d = self.new_driver()
+                self.assertEqual(self.names(d, "/"), ["a.txt", "sub"])
+                self.assertEqual(self.names(d, "/sub"), ["b.txt"])
+                self.assertEqual(len(self.calls(self.fake.link_path)) - before, 1)
+
+    def test_numbers_and_json_that_cant_be_read(self):
+        """int() refuses more than 4300 digits (ValueError), json gives up on JSON nested too deeply (RecursionError):
+        both were a 500 at the site. A size of more digits than a 64-bit number has isn't known; such JSON is an answer
+        that can't be understood."""
+        big = {**row(1), "FileLeafRef": "big.bin", "File_x0020_Size": "9" * 5000}
+        with self.fake.server.intercepting(self.listing(lambda request: json_response({"Row": [big]}))):
+            self.assertEqual([(entry.name, entry.size) for entry in self.new_driver().list("/")], [("big.bin", None)])
+        deep = self.listing(lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON))
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            self.new_driver().list("/")
 
 
 if __name__ == "__main__":

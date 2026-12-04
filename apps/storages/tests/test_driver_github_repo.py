@@ -6,6 +6,7 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_github
 from __future__ import annotations
 
 import io
+import json
 import threading
 import time
 import unittest
@@ -13,7 +14,7 @@ from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import github_repo
+from apps.storages.drivers import github_repo, http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -24,7 +25,7 @@ from apps.storages.drivers.base import (
     NotFound,
 )
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_github_repo import FakeGitHubRepo
 
 JSON = {"Content-Type": "application/json"}
@@ -336,6 +337,17 @@ class GitHubRepoTests(FakeMixin, unittest.TestCase):
         self.assertEqual(len(self.fake.calls), before)  # GitHub isn't asked meanwhile
         self.assertEqual(self.names(self.new_driver(), "/"), ["a.txt"])
 
+    def test_a_reset_time_out_of_range(self):
+        """x-ratelimit-reset is a Unix time: one past the year 9999 made datetime raise ValueError (OverflowError or
+        OSError elsewhere), a 500 at the site. GitHub is let be a minute then, as when it gives no time."""
+        for reset in ("99999999999999", "9" * 5000):
+            answer = lambda request, reset=reset: Response(403, b'{"message": "API rate limit exceeded"}',
+                                                          {**JSON, "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset})
+            with self.subTest(digits=len(reset)), self.fake.api.intercepting(answer):
+                with self.assertRaises(BackendError) as caught:
+                    self.new_driver().list("/")
+                self.assertIn("60", caught.exception.message)
+
     def test_a_secondary_limit(self):
         d = self.new_driver()
         d.list("/")
@@ -443,6 +455,15 @@ class GitHubRepoTests(FakeMixin, unittest.TestCase):
             with self.subTest(key=key, value=value):
                 self.assertIn(key, check({**good, key: value}))
 
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made every
+        request fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        check = github_repo.GitHubRepoDriver.validate_config
+        for token in ("ｇｈｐ_令牌", "ghp_a\nb"):
+            with self.subTest(token=token):
+                self.assertEqual(list(check({"owner": "o", "repo": "r", "token": token})), ["token"])
+        self.assertEqual(check({"owner": "o", "repo": "r", "token": " ghp_abc "}), {})  # used stripped
+
     def test_a_long_error_isnt_read_whole(self):
         """The body of an error answer: its first 64 KiB, for the words in it (http.read_error()). It was read whole,
         however long."""
@@ -454,6 +475,65 @@ class GitHubRepoTests(FakeMixin, unittest.TestCase):
         with self.fake.api.intercepting(answer), self.assertRaisesRegex(DriverError, "the blob is too large to read"):
             d.open("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all: httpx only limits each read, so GitHub (or the GitHub Enterprise
+        Server an admin named) answering slowly but steadily held the call, and the admin waiting on 测试连接, as long
+        as it liked. Not the upload of a blob, which takes as long as its bytes do."""
+        def slow():
+            yield b'{"ref": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if "/git/ref/" in request.path else None)
+        started = time.monotonic()
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+        def slow_blob(request):
+            if request.method == "POST" and request.path.endswith("/git/blobs"):
+                time.sleep(1)  # GitHub stores the blob before it answers
+                return self.fake.handle_api(request)
+            return None
+
+        d = self.new_driver()
+        with self.fake.api.intercepting(slow_blob), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            self.put(d, "/a.txt", b"a")
+        self.assertEqual(self.fake.files("o", "r"), {"a.txt": b"a"})
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end (a broken server, or a proxy before it) was
+        read into memory as long as it went on."""
+        body = LongBody(b'{"sha": "0000000000000000000000000000000000000000", "tree": [], "truncated": false}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if "/git/trees/" in request.path else None
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_numbers_and_json_that_cant_be_read(self):
+        """int() refuses more than 4300 digits (ValueError), json gives up on JSON nested too deeply (RecursionError):
+        both were a 500 at the site. A size of more digits than a 64-bit number has isn't known; such JSON is an answer
+        that can't be understood."""
+        self.put(self.new_driver(), "/a.txt", b"a")
+
+        def huge_sizes(request):
+            if request.method == "GET" and "/git/trees/" in request.path:
+                tree = json.loads(self.fake.handle_api(request).body)
+                for item in tree["tree"]:
+                    item["size"] = "1" * 5000
+                return json_response(tree)
+            return None
+
+        with self.fake.api.intercepting(huge_sizes):
+            self.assertEqual([(entry.name, entry.size) for entry in self.new_driver().list("/")], [("a.txt", None)])
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if "/git/trees/" in request.path else None
+        with self.fake.api.intercepting(deep), self.assertRaises(BackendError):
+            self.new_driver().list("/")
 
 
 if __name__ == "__main__":

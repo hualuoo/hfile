@@ -31,6 +31,12 @@ Login
     wrong, deleted or expired token, or one without the permission, is 401 [source: the middleware,
     functions/utils/auth/authCore.js; docs: token.md].
 
+Requests
+    A call has http.CALL_SECONDS in all, and its answer is read up to http.ANSWER_BYTES (http.fetch()), the listing of
+    a whole folder too. What takes as long as its bytes do, or as ImgBed works on it before it answers, has no
+    deadline: an upload's steps (Uploads), a rename (ImgBed moves the file in its channel) and ImgBed's own delete of
+    a folder (it deletes every file in it).
+
 Changes
     Renames and moves: POST /api/manage/rename/<id> with {"newFileId"}: 404 when the file is gone, 409 when the new id
     is taken; ImgBed moves the file in its channel too, and refuses files of its old Telegram channel and of Telegraph
@@ -119,6 +125,7 @@ import json
 import logging
 import secrets
 import tempfile
+import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
@@ -130,9 +137,11 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import filetypes, http, paths
 from ._cloud import (
+    MAX_DIGITS,
     KeyedLocks,
     TTLCache,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     origin,
@@ -368,7 +377,7 @@ class ImgBedDriver(StorageDriver):
             url = None
         if url is None or url.scheme not in ("http", "https") or not url.host:
             errors["url"] = gettext("The address should start with http:// or https://, like https://img.example.com.")
-        if not str(config.get("token") or "").isascii():  # it goes in a header, which takes ASCII only
+        if check_header(str(config.get("token") or "").strip(), gettext("API token")):  # in a header: ASCII only
             errors["token"] = gettext("An ImgBed API token has only ASCII letters, digits and symbols. Please copy it again from ImgBed.")
         try:
             base = paths.clean(config.get("base_path") or "/")
@@ -386,15 +395,19 @@ class ImgBedDriver(StorageDriver):
         """The id of the storage path: a file's id, or the start of the ids of a folder's files ("" for ImgBed's root)."""
         return "/".join(paths.segments(self._base) + paths.segments(path))
 
-    def _call(self, method: str, url: str, *, token: bool, timeout: float | None = None, **kwargs: Any) -> httpx.Response:
+    def _call(self, method: str, url: str, *, token: bool, timeout: float | None = None, takes_long: bool = False,
+              **kwargs: Any) -> httpx.Response:
+        """A request, its answer read whole (http.fetch()): in http.CALL_SECONDS, unless it `takes_long` (see Requests in
+        the module's docstring)."""
         headers = dict(kwargs.pop("headers", {}))
         if token and self._token:  # none at all without one: ImgBed answers 401
             headers["Authorization"] = "Bearer " + self._token
         if timeout is not None:
             kwargs["timeout"] = httpx.Timeout(timeout, connect=http.CONNECT_TIMEOUT)
         try:
-            return self._http.send(self._http.build_request(method, url, headers=headers,
-                                                            extensions=http.configured(self._root), **kwargs))
+            request = self._http.build_request(method, url, headers=headers, extensions=http.configured(self._root), **kwargs)
+            return http.fetch(self._http, request, service=SERVICE,
+                              ends=None if takes_long else time.monotonic() + http.CALL_SECONDS)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         except (httpx.InvalidURL, UnicodeError):  # a URL or header of ImgBed's answer (an upload's) that can't be sent
@@ -532,13 +545,16 @@ class ImgBedDriver(StorageDriver):
                 raise _changed_name(part)
 
     def _rename(self, old: str, new: str) -> None:
-        answer = self._json("POST", f"/api/manage/rename/{_quote(old)}", "manage", json={"newFileId": new})
+        # Without a deadline: ImgBed moves the file in its channel before it answers (Changes).
+        answer = self._json("POST", f"/api/manage/rename/{_quote(old)}", "manage", json={"newFileId": new}, takes_long=True)
         stored = answer.get("newFileId") if isinstance(answer, dict) else None
         if isinstance(stored, str) and stored != new:
             raise DriverError(gettext('ImgBed stored the file as "%(stored)s", not as "%(name)s".') % {"stored": stored, "name": new})
 
     def _delete(self, file_id: str, *, folder: bool = False) -> dict[str, Any]:
-        answer = self._json("GET", f"/api/manage/delete/{_quote(file_id)}", "delete", params={"folder": "true"} if folder else None)
+        # The delete of a folder has no deadline: ImgBed deletes every file in it before it answers.
+        answer = self._json("GET", f"/api/manage/delete/{_quote(file_id)}", "delete", params={"folder": "true"} if folder else None,
+                            takes_long=folder)
         if not isinstance(answer, dict) or answer.get("success") is not True:
             raise DriverError(gettext("ImgBed refused this: %(message)s")
                               % {"message": short(answer.get("error") if isinstance(answer, dict) else None) or "-"})
@@ -662,8 +678,11 @@ class ImgBedDriver(StorageDriver):
 
     def _upload_call(self, query: Mapping[str, str], fields: Mapping[str, str],
                      file: tuple[str, str, BinaryIO, int] | None = None) -> Any:
+        """A step of an upload through ImgBed, without a deadline: ImgBed answers once it has stored (or merged) the
+        bytes in its channel."""
         body, headers = _form(fields, file)
-        return self._json("POST", "/upload", "upload", params=query, content=body, headers=headers, timeout=self.upload_timeout)
+        return self._json("POST", "/upload", "upload", params=query, content=body, headers=headers, timeout=self.upload_timeout,
+                          takes_long=True)
 
     @staticmethod
     def _stored(answer: Any) -> str:
@@ -709,9 +728,10 @@ class ImgBedDriver(StorageDriver):
         return DriverError(gettext("Hugging Face's storage refused the upload (HTTP %(status_code)s): %(message)s") % values)
 
     def _put(self, url: str, source: _Spool, offset: int, length: int, headers: dict[str, str]) -> httpx.Response:
-        """PUT bytes of the file to a URL of Hugging Face's storage, which has its signature in it: no token."""
+        """PUT bytes of the file to a URL of Hugging Face's storage, which has its signature in it: no token, no
+        deadline."""
         response = self._call("PUT", url, token=False, content=source.chunks(offset, length),
-                              headers={**headers, "Content-Length": str(length)})
+                              headers={**headers, "Content-Length": str(length)}, takes_long=True)
         if not response.is_success:
             raise self._refused_upload(response)
         return response
@@ -727,7 +747,9 @@ class ImgBedDriver(StorageDriver):
             self._put(href, source, 0, source.size, {str(key): str(value) for key, value in header.items()})
             return
         chunk = as_int(header.get("chunk_size")) or 0
-        urls = sorted((int(key), value) for key, value in header.items() if key.isascii() and key.isdigit() and isinstance(value, str))
+        # A key of more digits is no part number: int() refuses more than 4300 (ValueError, a 500).
+        urls = sorted((int(key), value) for key, value in header.items()
+                      if key.isascii() and key.isdigit() and len(key) <= MAX_DIGITS and isinstance(value, str))
         if chunk <= 0 or [number for number, _ in urls] != list(range(1, -(-source.size // chunk) + 1)):
             raise _unreadable()
         parts = []
@@ -739,8 +761,9 @@ class ImgBedDriver(StorageDriver):
             parts.append({"partNumber": number, "etag": etag})
         headers = {"Accept": "application/vnd.git-lfs+json", "Content-Type": "application/vnd.git-lfs+json"}
         own = origin(href) == origin(self._root)  # ImgBed's completeMultipart, which passes it on to Hugging Face
+        # Without a deadline: Hugging Face's storage makes the file of its parts before it answers.
         response = self._call("POST", href, token=own, content=json.dumps({"oid": source.sha256, "parts": parts}).encode(),
-                              headers=headers, timeout=self.upload_timeout)
+                              headers=headers, timeout=self.upload_timeout, takes_long=True)
         if not response.is_success:
             raise self._failure(response, "upload") if own else self._refused_upload(response)
 
@@ -767,8 +790,9 @@ class ImgBedDriver(StorageDriver):
                       "fileName": name, "fileType": mime}
             if isinstance(info.get("channelName"), str):
                 commit["channelName"] = info["channelName"]
+            # Without a deadline: ImgBed commits the file to Hugging Face before it answers.
             return self._stored(self._json("POST", "/upload/huggingface/commitUpload", "upload", json=commit,
-                                           timeout=self.upload_timeout))
+                                           timeout=self.upload_timeout, takes_long=True))
 
     def _upload(self, folder_id: str, name: str, data: BinaryIO, size: int, *, replacing: bool) -> str:
         """Upload a file into the folder with the id `folder_id`: the id ImgBed stored it as. `replacing`: the listing

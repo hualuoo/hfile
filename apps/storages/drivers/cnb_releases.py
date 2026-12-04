@@ -20,7 +20,8 @@ Requests
     Releases come from /{repo}/-/releases/latest (404 when there is none), or with all_releases from
     /{repo}/-/releases, `page_size` a page, newest first, at most `max_pages` pages. /{repo} gives the
     repository's visibility_level (Public, Private or Secret). Errors are {"errcode", "errmsg"}. Answers are
-    cached for `cache_ttl` seconds.
+    cached for `cache_ttl` seconds. A call has http.CALL_SECONDS in all, and its answer is read up to
+    http.ANSWER_BYTES (GitHub Releases' _get).
 
 Downloads
     download_url(): a public repository's file's browser_download_url

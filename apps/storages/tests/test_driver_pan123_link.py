@@ -7,13 +7,15 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_pan123
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 import unittest
 import urllib.parse
 
-from apps.storages.drivers.base import AuthError, NotFound
+from apps.storages.drivers.base import AuthError, BackendError, NotFound
 from apps.storages.drivers.pan123_link import Pan123LinkDriver, sign
 from apps.storages.tests.contract import EMPTY_FOLDER, READ_ONLY_TREE, ReadOnlyContract
+from apps.storages.tests.fake_cloud_http import Response
 from apps.storages.tests.fake_pan123_link import FakePan123Link
 
 UID = 1800000000
@@ -148,6 +150,46 @@ class Pan123LinkTests(unittest.TestCase):
         self.assertEqual(Pan123LinkDriver.validate_config({"tree": self.tree, "uid": UID, "private_key": KEY}), {})
         self.assertEqual(list(Pan123LinkDriver.validate_config({"tree": self.tree, "private_key": KEY})), ["uid"])
         self.assertEqual(sorted(Pan123LinkDriver.validate_config({"tree": "a:\n    b:", "private_key": KEY})), ["tree", "uid"])
+
+    def test_heads_have_their_time_in_all(self):
+        """URL tree's HEADs, which these links have: a stat's has head_seconds in all, a listing's share them, and the
+        sizes not found by then are unknown. They had 60 seconds for each read and each redirect: a CDN, or the
+        admin's own domain, slow to answer held stat(), a listing that asks for sizes and 测试连接 for minutes."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def silent(request):  # a HEAD gets no answer while the test runs
+            if request.method == "HEAD":
+                release.wait(10)
+            return None
+
+        class Impatient(Pan123LinkDriver):
+            head_seconds = 0.5
+
+        d = Impatient({"tree": self.tree, "uid": UID, "private_key": KEY, "head_sizes": True})
+        self.addCleanup(d.close)
+        with self.fake.server.intercepting(silent):
+            started = time.monotonic()
+            self.assertIsNone(d.stat("/x.bin").size)
+            self.assertEqual({entry.name: entry.size for entry in d.list("/music")}, {"02 a+b.wma": None})
+            self.assertLess(time.monotonic() - started, 4)
+
+    def test_odd_answers(self):
+        """A Last-Modified whose offset has many digits (email.utils' OverflowError) was a 500 of stat() and of a
+        listing that asks for sizes: it is no time. A download whose range starts at a number of more digits than
+        int() takes is the wrong range, not a 500."""
+        odd = lambda request: (Response(200, b"", {"Content-Length": "100",
+                                                   "Last-Modified": "Fri, 31 Dec 9999 23:59:59 +99999999999999999999"})
+                               if request.method == "HEAD" else None)
+        with self.fake.server.intercepting(odd):
+            entry = self.driver(uid=UID, private_key=KEY).stat("/x.bin")
+            self.assertEqual((entry.size, entry.modified), (100, None))
+            listed = self.driver(uid=UID, private_key=KEY, head_sizes=True).list("/")
+            self.assertEqual({entry.name: entry.size for entry in listed}, {"x.bin": 100, "music": None})
+        ranged = lambda request: (Response(206, b"x", {"Content-Range": "bytes " + "1" * 5000 + "-1/100"})
+                                  if request.method == "GET" else None)
+        with self.fake.server.intercepting(ranged), self.assertRaises(BackendError):
+            self.driver(uid=UID, private_key=KEY).open("/x.bin", 1, 1)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ Paths
     with the parameters FolderServerRelativeUrl, a ViewXml naming the fields FileLeafRef, FSObjType, File_x0020_Size,
     Modified and UniqueId with a RowLimit of page_size, RenderOptions ListData (2) and EnableMediaTAUrls (4096),
     DatesInUtc and AddRequiredFields. The answer's Row holds the items; its NextHref, while there are more, is the
-    next page's query.
+    next page's query: at most `max_pages` pages, and one given before, or a page of nothing new, is an error
+    (_cloud.Pages).
         https://learn.microsoft.com/sharepoint/dev/sp-add-ins/working-with-lists-and-list-items-with-rest
         https://learn.microsoft.com/sharepoint/dev/solution-guidance/supporting-and-in-file-and-folder-with-the-resourcepath-api
     From OpenList: FSObjType "1" is a folder, File_x0020_Size the bytes as text, "Modified." the time in ISO 8601,
@@ -31,7 +32,8 @@ Login
     a browser does: the right password gets the 302 and the cookie, a wrong one the form again. Redirects are followed
     on the link's host only; one to another host is a sign-in (AuthError). The cookies go to that host only, in each
     request's Cookie header (the HTTP client keeps none). Then POST <web>/_api/contextinfo gives the form digest that
-    POST requests without OAuth need in X-RequestDigest, valid FormDigestTimeoutSeconds:
+    POST requests without OAuth need in X-RequestDigest, valid FormDigestTimeoutSeconds (taken within a minute and a
+    day):
         https://learn.microsoft.com/sharepoint/dev/sp-add-ins/complete-basic-operations-using-sharepoint-rest-endpoints
     Cookie and digest are kept that long as one session (TokenCache). When SharePoint refuses one (401, 403, a
     redirect away), the link is opened again, once.
@@ -40,8 +42,9 @@ Requests
     SharePoint throttles with 429 or 503 and a Retry-After it asks clients to honour: a short one (10 s at most)
     is waited out once, opening the link, listing and downloading; a longer one is an error at once.
         https://learn.microsoft.com/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online
-    A download's answer that isn't the file is read to its end when it is short (http.drain()), so that its
-    connection can be used again; a longer one is cut off.
+    A call has http.CALL_SECONDS in all, that wait included, and its answer is read up to http.ANSWER_BYTES
+    (http.fetch()). A download's answer that isn't the file is read to its end when it is short (http.drain()), so
+    that its connection can be used again; a longer one is cut off.
 
 Links
     Folder links (/:f:/) on <tenant>-my.sharepoint.com and <tenant>.sharepoint.com, or sharepoint.cn (21Vianet),
@@ -87,6 +90,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     TTLCache,
     as_int,
@@ -214,9 +219,12 @@ def _folder_page(url: httpx.URL) -> tuple[str, str] | None:
 
 
 def _send(client: httpx.Client, method: str, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> httpx.Response:
-    """client's request, sent once more after a short Retry-After when SharePoint throttles it (429, 503)."""
+    """client's request, sent once more after a short Retry-After when SharePoint throttles it (429, 503). An answer
+    that isn't `stream`ed is read whole (http.fetch()), the two tries and the wait between them in http.CALL_SECONDS."""
+    ends = None if stream else time.monotonic() + http.CALL_SECONDS
     for attempt in range(2):
-        response = client.send(client.build_request(method, url, **kwargs), stream=stream)
+        request = client.build_request(method, url, **kwargs)
+        response = client.send(request, stream=True) if stream else http.fetch(client, request, service=SERVICE, ends=ends)
         wait = retry_after(response) if response.status_code in (429, 503) and not attempt else None
         if wait is None:
             break
@@ -318,6 +326,7 @@ class OneDriveShareDriver(StorageDriver):
 
     # Tuning; the tests make page_size small.
     page_size: ClassVar[int] = 500  # rows a listing request
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: half a million rows
     cache_ttl: ClassVar[float] = 60.0  # seconds a folder's listing is kept
     max_redirects: ClassVar[int] = 5
 
@@ -418,7 +427,9 @@ class OneDriveShareDriver(StorageDriver):
         digest = answer.get("FormDigestValue") if isinstance(answer, dict) else None
         if not isinstance(digest, str) or not digest:
             raise _not_understood()
-        lifetime = as_int(answer.get("FormDigestTimeoutSeconds")) or DIGEST_LIFETIME
+        # As SharePoint says, within a minute and a day: float() of one of 400 digits raised OverflowError (a 500), and
+        # one below nothing had the link opened again for every call.
+        lifetime = min(max(as_int(answer.get("FormDigestTimeoutSeconds")) or DIGEST_LIFETIME, 60), 86400)
         return _Session(cookies=cookies, web=web, library=library, folder=folder, digest=digest), float(lifetime)
 
     @staticmethod
@@ -469,7 +480,7 @@ class OneDriveShareDriver(StorageDriver):
             "AddRequiredFields": True,
         }}
         items: dict[str, _Item] = {}
-        url, seen = base, set()
+        url, pages = base, Pages(SERVICE, self.max_pages)
         while True:
             answer = self._post(session, url, body)
             data = answer["ListData"] if isinstance(answer.get("ListData"), dict) else answer
@@ -485,9 +496,9 @@ class OneDriveShareDriver(StorageDriver):
                 return items
             if not isinstance(following, str) or not following.startswith("?"):
                 raise _not_understood()
-            if following in seen:
-                raise BackendError(gettext("%(service)s repeated a page address.") % {"service": SERVICE})
-            seen.add(following)
+            # The next page, unless SharePoint would go round without end: an address it gave before, a page of
+            # nothing new.
+            pages.next_page(following, [row.get("UniqueId") for row in rows if isinstance(row, dict)])
             url = base + "&" + following[1:]
 
     def _listing(self, path: str) -> dict[str, _Item]:
@@ -581,7 +592,8 @@ class OneDriveShareDriver(StorageDriver):
         if origin(item.item_url) != origin(session.web):
             return None  # the cookie goes to the share's host only
         try:
-            response = self._http.get(item.item_url, headers={"Accept": "application/json", "Cookie": session.cookies})
+            request = self._http.build_request("GET", item.item_url, headers={"Accept": "application/json", "Cookie": session.cookies})
+            response = http.fetch(self._http, request, service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         answer = json_or_none(response) if response.status_code == 200 else None

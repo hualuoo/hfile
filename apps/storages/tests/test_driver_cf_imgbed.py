@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import os
+import time
 import unittest
 import urllib.parse
 from unittest import mock
@@ -29,11 +30,12 @@ from apps.storages.drivers.base import (
 from apps.storages.drivers.cf_imgbed import FORBIDDEN, ImgBedDriver, _routable
 from apps.storages.tests.contract import UNUSUAL_NAMES, DriverContract
 from apps.storages.tests.fake_cf_imgbed import NAME_UNSAFE, FakeImgBed
-from apps.storages.tests.fake_cloud_http import FakeServer, Response, json_response
+from apps.storages.tests.fake_cloud_http import LONG, FakeServer, LongBody, Response, json_response
 
 KIB = 1024
 ALL = ("list", "upload", "delete", "manage")
 SMALL = {"chunk_above": 600 * KIB, "chunk_size": 256 * KIB, "discord_chunk": 200 * KIB, "direct_from": 600 * KIB}
+JSON = {"Content-Type": "application/json"}
 
 
 def driver_class(**attrs):
@@ -680,8 +682,9 @@ class ImgBedTests(FakeMixin, unittest.TestCase):
 
     def test_a_redirect(self):
         d = self.new_driver()
-        response = httpx.Response(302, headers={"Location": "https://login.example.com/"})
-        with mock.patch.object(d._http, "send", return_value=response):
+        redirect = lambda request: (Response(302, b"", {"Location": "https://login.example.com/"})
+                                    if request.path.startswith("/api/") else None)
+        with self.fake.server.intercepting(redirect):
             with self.assertRaises(BackendError):
                 d.list("/")
 
@@ -704,6 +707,82 @@ class ImgBedTests(FakeMixin, unittest.TestCase):
                     self.put(d, "/hf.bin", data)
         self.assertEqual(self.fake.hf_calls, [])
 
+    def test_part_numbers_that_cant_be_read(self):
+        """The part URLs of a direct upload to Hugging Face are numbered by the keys of ImgBed's answer: one of more
+        digits than int() takes (ValueError, a 500 at the site) is no part number, and the upload an answer that
+        couldn't be understood."""
+        d = self.new_driver(channel="huggingface")
+        action = {"href": self.fake.hf.url + "/lfs/abc", "header": {"chunk_size": str(256 * KIB),
+                                                                    "1" * 5000: self.fake.hf.url + "/lfs/abc/1"}}
+        answer = lambda request: (json_response({"success": True, "fullId": "base/hf.bin", "filePath": "hf.bin",
+                                                 "needsLfs": True, "alreadyExists": False, "uploadAction": action})
+                                  if request.path == "/upload/huggingface/getUploadUrl" else None)
+        with self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+            self.put(d, "/hf.bin", os.urandom(700 * KIB))
+        self.assertEqual(self.fake.hf_calls, [])
+
+    def test_a_slow_answer(self):
+        """An API call has http.CALL_SECONDS in all: httpx only limits each read, so an ImgBed (its address an
+        admin's) answering slowly but steadily held the call, and the admin waiting on 测试连接, as long as it liked."""
+        def slow():
+            yield b'{"files": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slow(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path == "/api/manage/list" else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_calls_that_take_long(self):
+        """No deadline for what takes as long as its bytes do, or as ImgBed works on it before it answers: an upload
+        (through ImgBed, and straight to Hugging Face, and its commit there), a rename (ImgBed moves the file in its
+        channel) and ImgBed's own delete of a folder."""
+        def late(request):  # answered after a while
+            if (request.path in ("/upload", "/upload/huggingface/commitUpload") or request.path.startswith("/api/manage/rename/")
+                    or request.arg("folder") == "true"):
+                time.sleep(0.7)
+            return None
+
+        def late_to_hugging_face(request):
+            time.sleep(0.7)
+            return None
+
+        d, hf = self.new_driver(), self.new_driver(channel="huggingface")
+        with self.fake.server.intercepting(late), self.fake.hf.intercepting(late_to_hugging_face), \
+                mock.patch.object(http, "CALL_SECONDS", 0.5):
+            self.put(d, "/f/a.txt", b"a")
+            d.rename("/f/a.txt", "b.txt")
+            d.delete("/f")
+            self.put(hf, "/hf.bin", os.urandom(700 * KIB))
+        self.assertEqual(self.names(d, "/"), ["hf.bin"])
+        self.assertEqual([call["method"] for call in self.fake.hf_calls], ["PUT"])
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on."""
+        body = LongBody(b'{"files": [], "directories": []}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/api/manage/list" else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.new_driver().list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_numbers_and_json_that_cant_be_read(self):
+        """int() refuses more than 4300 digits (ValueError), json gives up on JSON nested too deeply (RecursionError):
+        both were a 500 at the site. A size or a time of more digits than a 64-bit number has isn't known; such JSON is
+        an answer that can't be understood."""
+        self.fake.put("base/big.bin", b"x", FileSizeBytes="9" * 5000, TimeStamp="9" * 5000)
+        d = self.new_driver()
+        self.assertEqual([(entry.name, entry.size, entry.modified) for entry in d.list("/")], [("big.bin", None, None)])
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if request.path == "/api/manage/list" else None
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
+
     # -- settings
 
     def test_settings(self):
@@ -713,6 +792,8 @@ class ImgBedTests(FakeMixin, unittest.TestCase):
         self.assertIn("url", check({**good, "url": "img.example.com"}))
         self.assertIn("url", check({**good, "url": "ftp://img.example.com"}))
         self.assertIn("token", check({**good, "token": "imgbed_ab\u200bc"}))  # pasted with a zero-width space
+        self.assertIn("token", check({**good, "token": "imgbed_ab\nc"}))  # nor can a header have this
+        self.assertEqual(check({**good, "token": " imgbed_abc\n"}), {})  # used stripped
         self.assertIn("base_path", check({**good, "base_path": "/a/../b"}))
         self.assertIn("base_path", check({**good, "base_path": "/my pictures"}))
         self.assertEqual(check({**good, "base_path": "/图片/2026"}), {})
