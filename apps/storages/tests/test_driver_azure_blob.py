@@ -18,12 +18,14 @@ import os
 import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
 from apps.storages import config as storage_config
+from apps.storages.drivers import azure_blob
 from apps.storages.drivers.azure_blob import (
     API_VERSION,
     AzureBlobDriver,
@@ -525,6 +527,13 @@ def xml_error(status, code, message="", **headers):
 
 @mock.patch.object(BlobClient, "_pause", staticmethod(lambda attempt: None))
 class ErrorTests(unittest.TestCase):
+    def test_the_message_counts_whole_seconds(self):
+        """ngettext() of a float (CALL_SECONDS) warns, DeprecationWarning, and a later Python may refuse it: the count
+        is an int; the message shows the seconds as before."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertIn("60", azure_blob._too_slow().message)
+
     def test_a_missing_container(self):
         d = mock_driver(self, lambda request: xml_error(404, "ContainerNotFound", "The specified container does not exist."))
         with self.assertRaises(BackendError) as caught:

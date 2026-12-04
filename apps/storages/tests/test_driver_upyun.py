@@ -5,6 +5,7 @@ names and params."""
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import hmac
 import io
@@ -311,6 +312,25 @@ class ErrorTests(unittest.TestCase):
         d.clock_offset = -7200  # our clock two hours late
         put(d, "/a.txt", b"x")
         self.assertLess(abs(d.clock_offset), 5)
+
+    def test_a_server_date_without_a_zone(self):
+        """A Date with -0000 (RFC 2822: the zone isn't known) came without a zone and was taken as this machine's local
+        time: our clock was corrected by 8 hours too many. It is UTC. An offset of many digits, which email.utils
+        can't convert (OverflowError), is no time."""
+        server = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+        sent = []
+
+        def handler(request):
+            sent.append(request.headers["Date"])
+            if len(sent) == 1:  # a HEAD's answer has no code: the Date tells
+                return httpx.Response(401, headers={"Date": server.strftime("%a, %d %b %Y %H:%M:%S -0000")})
+            return httpx.Response(200, headers={"x-upyun-file-type": "file", "x-upyun-file-size": "3"})
+
+        d = make(self, attrs={"transport": httpx.MockTransport(handler)})
+        self.assertEqual(d.stat("/a.txt").size, 3)
+        self.assertEqual(len(sent), 2)
+        self.assertLess(abs(d.clock_offset - 7200), 60)
+        self.assertIsNone(upyun._http_date("Fri, 31 Dec 9999 23:59:59 +99999999999999999999"))
 
     def test_missing_and_short(self):
         d = make(self)

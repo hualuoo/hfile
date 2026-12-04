@@ -8,8 +8,10 @@ Paths
     base path taken out.
 
     Listings use MLSD when the server has it (FEAT lists MLST), else CWD and "LIST -a", parsed in
-    the Unix and the Windows (IIS, DOS) formats. stat uses MLST, else SIZE, MDTM and CWD. A listed
-    symlink shows as what it points to.
+    the Unix and the Windows (IIS, DOS) formats. stat uses MLST, else SIZE, MDTM and CWD; until SIZE
+    has given a size once (on a server that refuses it for every file, never), what is neither a file
+    to SIZE nor a folder is looked for in its folder's LIST. A listed symlink shows as what it points
+    to.
 
 Params
     host, port, username, password, base_path, encoding, passive, tls, verify_tls, rest,
@@ -21,7 +23,9 @@ Connections
     than an hour (its TLS session may be expiring, see FTPDriver._release); control connections send
     TCP keepalives while a transfer runs. Passive mode connects the data channel to the control
     connection's address, whatever address the server's PASV reply names; active mode takes the data
-    connection from that address only.
+    connection from that address only. Each read and write has TIMEOUT; a listing or a stat has
+    CALL_SECONDS in all, after which its connections are shut down (transfers, and changes such as
+    deleting a large folder, take as long as they take).
 
 Changes
     Deleting a folder lists it with LIST, which shows symlinks as links, and deletes a link without
@@ -50,9 +54,9 @@ Limits
     No copy (FTP has no server-side copy; can_copy is False). LIST times have minute precision and
     are read as UTC, like MLSD and MDTM times; folders' times are unknown without MLST. The largest
     file is what the server accepts. On a server without MLST whose SIZE is refused (vsftpd with
-    SIZE left out of cmds_allowed) existing files look missing, and an upload over one is written in
-    place. Pure-FTPd with -x (ProhibitDotFilesWrite) refuses the hidden temporary names: existing
-    files can't be replaced there.
+    SIZE left out of cmds_allowed) looking at a file lists its folder, and listings leave out
+    symlinks to files. Pure-FTPd with -x (ProhibitDotFilesWrite) refuses the hidden temporary names:
+    existing files can't be replaced there.
 """
 
 from __future__ import annotations
@@ -96,6 +100,7 @@ from .pool import Pool
 log = logging.getLogger("hfile.storage.ftp")
 
 TIMEOUT = 30.0  # seconds, for connecting and for each read or write
+CALL_SECONDS = 60.0  # a listing or a stat has this long in all (FTPDriver._session)
 KEEPALIVE = 60  # seconds a control connection is quiet before TCP keepalives start (_keep_alive)
 TLS_SESSION_AGE = 3600.0  # seconds an FTPS control connection is used for (FTPDriver._release)
 CHUNK = 256 * 1024
@@ -203,11 +208,13 @@ class _LenientRepliesMixin:
 class _PlainFTP(_LenientRepliesMixin, _ActivePortMixin, ftplib.FTP):
     hfile_broken = False
     hfile_retire_at = math.inf
+    hfile_data = None  # the data connection a listing reads now (_cut_off)
 
 
 class _TLSFTP(_LenientRepliesMixin, _ActivePortMixin, ftplib.FTP_TLS):
     hfile_broken = False
     hfile_retire_at = math.inf
+    hfile_data = None
     implicit = False
 
     def connect(self, host="", port=0, timeout=-999, source_address=None):
@@ -280,6 +287,36 @@ def _keep_alive(sock: socket.socket) -> None:
         for option, value in (("TCP_KEEPIDLE", KEEPALIVE), ("TCP_KEEPINTVL", KEEPALIVE), ("TCP_KEEPCNT", 4)):
             if hasattr(socket, option):
                 sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+
+
+@contextlib.contextmanager
+def _cut_off(ftp: ftplib.FTP, ends: float | None) -> Iterator[None]:
+    """While the block runs, a watchdog shuts the control connection down at `ends` (a time.monotonic()), and the data
+    connection a listing reads then (hfile_data), as http.cut_off() does an HTTP answer's: each read has TIMEOUT,
+    which a server answering slowly but steadily never runs into. Nothing without `ends`."""
+    if ends is None:
+        yield
+        return
+
+    def shut_down():
+        for sock in (ftp.sock, ftp.hfile_data):
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)  # the TCP connection, under any TLS
+
+    watchdog = threading.Timer(max(ends - time.monotonic(), 0.0), shut_down)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+
+
+def _too_slow() -> BackendError:
+    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.",
+                                 "The storage didn't finish answering in %(seconds)s seconds. Please try again later.",
+                                 int(CALL_SECONDS)) % {"seconds": format(CALL_SECONDS, "g")})
 
 
 # --- listings ------------------------------------------------------------------------------------
@@ -582,6 +619,7 @@ class FTPDriver(StorageDriver):
         self._features_lock = threading.Lock()
         self._mlsd = True  # MLSD worked (or wasn't tried yet)
         self._no_rest = False  # the server refused REST: ranges are read from the start
+        self._size_answers = False  # SIZE gave a file's size: from then on, one it refuses is no file
         self._list_args = "-a"
         self._context: ssl.SSLContext | None = None
         self._pool: Pool[ftplib.FTP] = Pool(
@@ -732,18 +770,24 @@ class FTPDriver(StorageDriver):
         return e, True
 
     @contextlib.contextmanager
-    def _session(self) -> Iterator[ftplib.FTP]:
+    def _session(self, ends: float | None = None) -> Iterator[ftplib.FTP]:
+        """A connection from the pool for the block; with `ends` (a time.monotonic()), the block has until then: a
+        listing or a stat (each read has TIMEOUT, which a server answering slowly but steadily never runs into)."""
         ftp = self._pool.acquire()
         broken = False
         try:
-            yield ftp
+            with _cut_off(ftp, ends):
+                yield ftp
         except BaseException as e:
             error, broken = self._error(e)
+            if ends is not None and time.monotonic() >= ends and not isinstance(e, DriverError):
+                error, broken = _too_slow(), True  # the watchdog shut the connection down
             if error is e:
                 raise
             raise error from e
         finally:
-            self._release(ftp, broken=broken)
+            # One the watchdog may have shut down as the block ended isn't used again either.
+            self._release(ftp, broken=broken or (ends is not None and time.monotonic() >= ends))
 
     def _release(self, ftp: ftplib.FTP, *, broken: bool = False) -> None:
         """Give a connection back to the pool. It's closed instead when it's broken, a transfer on it failed (see
@@ -779,6 +823,7 @@ class FTPDriver(StorageDriver):
 
     def _read_data(self, ftp: ftplib.FTP, command: str) -> list[bytes]:
         conn = ftp.transfercmd(command)
+        ftp.hfile_data = conn  # for the watchdog (_cut_off)
         chunks, total = [], 0
         try:
             while True:
@@ -794,6 +839,7 @@ class FTPDriver(StorageDriver):
             ftp.hfile_broken = True
             raise
         finally:
+            ftp.hfile_data = None
             _close_data(conn)
         try:
             ftp.voidresp()
@@ -896,9 +942,11 @@ class FTPDriver(StorageDriver):
         except ftplib.error_perm:
             return None
         try:
-            return int(answer[3:].strip())
+            size = int(answer[3:].strip())
         except ValueError:
             return None
+        self._size_answers = True
+        return size
 
     def _mdtm(self, ftp: ftplib.FTP, path: str) -> datetime.datetime | None:
         if "MDTM" not in self._learn_features(ftp):
@@ -945,7 +993,19 @@ class FTPDriver(StorageDriver):
             return Entry(name=name, path=path, is_dir=False, size=size, modified=self._mdtm(ftp, path))
         if self._is_dir(ftp, path):
             return Entry(name=name, path=path, is_dir=True)
-        return None
+        if self._size_answers:
+            return None
+        # A server may refuse SIZE for every file (vsftpd with SIZE left out of cmds_allowed): the folder's listing
+        # tells then. Taken for a new file, an upload over an existing one was written in place, and deleted with
+        # the old file when it failed.
+        try:
+            items = self._list_items(ftp, paths.parent(path))
+        except (NotFound, NotADirectory):
+            return None
+        item = next((item for item in items if item.name == name and item.kind != "dir"), None)
+        if item is None:
+            return None
+        return Entry(name=name, path=path, is_dir=False, size=item.size, modified=item.modified)
 
     # -- reading
 
@@ -957,7 +1017,7 @@ class FTPDriver(StorageDriver):
                 log.info("deleted a temporary file left by an interrupted upload: %s", item.name)
 
     def list(self, path: str) -> list[Entry]:
-        with self._session() as ftp:
+        with self._session(time.monotonic() + CALL_SECONDS) as ftp:
             entries = []
             for item in self._list_items(ftp, path):
                 if item.name.startswith(TEMP_PREFIX):
@@ -977,7 +1037,7 @@ class FTPDriver(StorageDriver):
             return entries
 
     def stat(self, path: str) -> Entry:
-        with self._session() as ftp:
+        with self._session(time.monotonic() + CALL_SECONDS) as ftp:
             return self._stat(ftp, path)
 
     def open(self, path: str, offset: int = 0, length: int | None = None) -> ReadStream:

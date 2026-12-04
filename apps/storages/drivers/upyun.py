@@ -166,12 +166,15 @@ def _unix_time(value: Any) -> datetime.datetime | None:
 
 
 def _http_date(value: str | None) -> float | None:
+    """The Unix time of a Date header; None when it can't be read (an offset of many digits is an OverflowError in
+    email.utils). One without a zone ("-0000": RFC 2822's unknown zone) is UTC, not this machine's local time."""
     if not value:
         return None
     try:
-        return email.utils.parsedate_to_datetime(value).timestamp()
-    except (TypeError, ValueError, IndexError):
+        moment = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
 # --- the driver -----------------------------------------------------------------------------------

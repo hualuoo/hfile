@@ -99,6 +99,13 @@ class OddAnswerTests(unittest.TestCase):
         self.assertEqual(_ids.id_key("²"), (1, "²"))
         self.assertEqual(sorted(["12", "²", "3"], key=_ids.id_key), ["3", "12", "²"])
 
+    def test_xml_in_a_multibyte_encoding(self):
+        """STOR-04 too: XML declaring a multi-byte encoding other than UTF-8 and UTF-16 (GBK, Shift_JIS), which
+        expat can't read, was a ValueError."""
+        for encoding in ("GBK", "Shift_JIS", "Big5", "EUC-KR"):
+            with self.subTest(encoding=encoding):
+                self.assertIsNone(open115._xml(f'<?xml version="1.0" encoding="{encoding}"?><Error/>'.encode()))
+
 
 class Open115ContractTests(FakeMixin, DriverContract, unittest.TestCase):
     """The contract in a fresh folder of a shared account (base_path is that folder)."""

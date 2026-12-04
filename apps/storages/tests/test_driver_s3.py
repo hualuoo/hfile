@@ -16,6 +16,7 @@ import threading
 import time
 import types
 import unittest
+import warnings
 from unittest import mock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -893,6 +894,30 @@ class ErrorTests(unittest.TestCase):
         self.assertLess(abs((sent - server_time).total_seconds()), 60)
         self.assertGreater(d._s3().clock_offset, 7000)
 
+    def test_a_date_far_off_isnt_taken_for_the_time(self):
+        """A 403 dated far off (by a proxy, say) set our clock by it. Dated 31 Dec 9999 23:59:59 -2359, in the year
+        10000 in UTC, every request after it couldn't be signed (ValueError, a 500), so none went out to set the clock
+        back, and download links failed too; dated 1900, everything was signed in 1900. A Date more than a day off
+        our clock isn't believed: the storage's error stands (correct the server's time)."""
+        for date in ("Fri, 31 Dec 9999 23:59:59 -2359", "Mon, 01 Jan 1900 00:00:00 GMT"):
+            calls = []
+
+            def handler(request, date=date):
+                calls.append(request.headers["x-amz-date"])
+                if len(calls) == 1:
+                    response = xml_error(403, "RequestTimeTooSkewed", "The difference ... is too large.")
+                    response.headers["date"] = date
+                    return response
+                return httpx.Response(200, content=EMPTY_LIST)
+
+            with self.subTest(date=date):
+                d = mock_driver(self, handler)
+                with self.assertRaises(AuthError):
+                    d.list("/")
+                self.assertEqual(d._s3().clock_offset, 0.0)
+                self.assertEqual(d.list("/"), [])
+                self.assertIn("X-Amz-Signature=", d.download_url("/a.bin", filename="a.bin"))
+
     def test_upload_retry_needs_a_seekable_body(self):
         bodies = []
 
@@ -1067,6 +1092,33 @@ class TimeTests(unittest.TestCase):
         fine = datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
         self.assertEqual(Entry("a", "/a", False, 1, fine).modified, fine)
 
+    def test_an_offset_too_large_for_a_time(self):
+        """STOR-05 too: an offset of many digits (Tue, 02 Jan 2024 03:04:05 +99999999999999999999) made email.utils
+        raise OverflowError, in a Last-Modified and in the Date of an error's answer: stat, downloads and every error
+        were a 500. It is no time."""
+        huge = "Tue, 02 Jan 2024 03:04:05 +99999999999999999999"
+        d = mock_driver(self, lambda request: httpx.Response(
+            200, stream=httpx.ByteStream(b"abc"), headers={"last-modified": huge, "content-length": "3", "etag": '"e"'}))
+        self.assertIsNone(d.stat("/a.txt").modified)
+        stream = d.open("/a.txt")
+        self.assertIsNone(stream.modified)
+        self.assertEqual(stream.read(), b"abc")
+
+        def missing(request):
+            if request.method == "HEAD":
+                return httpx.Response(404, headers={"date": huge})
+            return httpx.Response(200, content=EMPTY_LIST)
+
+        def refused(request):
+            response = xml_error(403, "AccessDenied")
+            response.headers["date"] = huge
+            return response
+
+        with self.assertRaises(NotFound):
+            mock_driver(self, missing).stat("/a.txt")
+        with self.assertRaises(AuthError):
+            mock_driver(self, refused).list("/")
+
 
 class _Dripping(fake_http.Handler):
     """An answer of 1000 bytes, one every 50 ms: never a read that waits long, and 50 s in all."""
@@ -1100,6 +1152,13 @@ class CallTimeTests(unittest.TestCase):
                 d.list("/")
             self.assertLess(time.monotonic() - started, 5)
         self.assertIn("秒内没有回答完", caught.exception.message)
+
+    def test_the_message_counts_whole_seconds(self):
+        """ngettext() of a float (CALL_SECONDS) warns, DeprecationWarning, and a later Python may refuse it: the count
+        is an int; the message shows the seconds as before."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertIn("60", s3._too_slow().message)
 
 
 class _Missing(fake_http.Handler):

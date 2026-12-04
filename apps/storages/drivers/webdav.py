@@ -32,7 +32,10 @@ Requests
     folder is asked for with "/" at the end, as RFC 4918 wants (Apache redirects it there
     otherwise); a file asked for so, which Apache refuses with 400, is asked for again without. GET
     and PROPFIND go again, once, when the connection drops before an answer. Of a redirect's or a
-    401's body at most 64 KiB is read. A time in CST is China Standard Time (UTC+8).
+    401's body at most 64 KiB is read. A time in CST is China Standard Time (UTC+8). A PROPFIND has
+    CALL_SECONDS in all, its redirects and pages included; the others have 60 s for each read and
+    write (the server may copy or delete a large folder for minutes, and a file takes as long as its
+    bytes do).
 
 Changes
     Missing folders above a new file or folder are made with MKCOL.
@@ -43,7 +46,9 @@ Downloads
 
 Uploads
     A PUT's answer is waited for a minute and a second more for each MiB sent: a proxy that buffered
-    the body passes it on first, and the server may store it slowly.
+    the body passes it on first, and the server may store it slowly. One the server answers with a new
+    Digest challenge (its first, or a new nonce once the old one expired) is sent again, once, when its
+    data can be read again.
 
 Names
     Names that aren't UTF-8 are left out.
@@ -63,6 +68,7 @@ import email.utils
 import logging
 import re
 import threading
+import time
 import urllib.parse
 import xml.parsers.expat
 from collections.abc import Iterable, Iterator
@@ -98,6 +104,7 @@ WRITE_CHUNK = 256 * 1024
 MAX_LISTING = 256 * 1024 * 1024  # bytes of the PROPFIND answers of one listing, all its pages together
 MAX_PAGES = 1000  # pages of one listing
 UNUSED_BODY_MAX = 64 * 1024  # bytes httpx reads of a redirect's or a 401's body
+CALL_SECONDS = 60.0  # a PROPFIND has this long in all, its redirects and pages included (WebDAVDriver._propfind)
 
 _PROPFIND = (b'<?xml version="1.0" encoding="utf-8"?>\n'
              b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/>'
@@ -208,8 +215,9 @@ class _MultiStatus:
     def feed(self, data: bytes, final: bool = False) -> None:
         try:
             self._parser.Parse(data, final)
-        # LookupError: an encoding Python doesn't know, which was a 500 (STOR-04).
-        except (xml.parsers.expat.ExpatError, LookupError) as e:
+        # LookupError: an encoding Python doesn't know; ValueError: a multi-byte one other than UTF-8 and UTF-16 (GBK,
+        # Shift_JIS), which expat can't read. Both were a 500 (STOR-04).
+        except (xml.parsers.expat.ExpatError, LookupError, ValueError) as e:
             raise _BadXML(str(e)) from None
 
     @staticmethod
@@ -399,12 +407,17 @@ def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
     return url.scheme, url.host, url.port or default
 
 
+def _too_slow() -> BackendError:
+    return BackendError(gettext("The WebDAV server didn't answer in time. Please try again later."))
+
+
 class _Auth(httpx.Auth):
     """Basic with every request; Digest from the first time the server asks for it. The server's challenge
     goes to httpx's DigestAuth as it is, so that every later request carries the answer from the start:
     a streamed body (an upload) can't be sent a second time just to learn it. On a server that wants
     Digest for writes only (Apache's usual <LimitExcept GET PROPFIND>), the first two uploads failed
-    (STOR-08); now the first one goes again (WebDAVDriver.write) and the next ones go through."""
+    (STOR-08); now the first one goes again (WebDAVDriver.write) and the next ones go through. So does the
+    first one after the server's nonce expired (_AskedAgain)."""
 
     def __init__(self, username: str, password: str):
         token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
@@ -447,6 +460,12 @@ class _Auth(httpx.Auth):
                 pass
             return
         yield from self._digest.auth_flow(request)
+
+
+class _AskedAgain(BackendError):
+    """The server answered a request with a new Digest challenge (its nonce had expired: Apache's last 300 s), which
+    httpx then knows; but the request's body was streamed as it was read, and httpx can't send it a second time
+    (StreamConsumed). write() sends its data again."""
 
 
 # --- uploads and downloads -----------------------------------------------------------------------
@@ -591,11 +610,17 @@ class WebDAVDriver(StorageDriver):
         return self._base_url + encoded + ("/" if folder and segments else "")
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, content=None,
-              follow: bool = False, timeout=httpx.USE_CLIENT_DEFAULT) -> httpx.Response:
+              follow: bool = False, timeout=httpx.USE_CLIENT_DEFAULT, ends: float | None = None) -> httpx.Response:
         # A read goes again, once, when the connection dropped before an answer came: a kept-alive connection the
         # server had closed meanwhile does that (STOR-09). A change may have been made all the same: not that.
+        # With `ends` (a time.monotonic()), no try starts after it, and none waits for its answer beyond it.
         again = method in ("GET", "PROPFIND")
         while True:
+            if ends is not None:
+                left = ends - time.monotonic()
+                if left <= 0:
+                    raise _too_slow()
+                timeout = httpx.Timeout(min(http.TIMEOUT, left), connect=min(http.CONNECT_TIMEOUT, left))
             try:
                 request = self._client.build_request(method, url, headers=headers, content=content, timeout=timeout)
                 response = self._client.send(request, stream=True, follow_redirects=follow)
@@ -605,11 +630,11 @@ class WebDAVDriver(StorageDriver):
             except DriverError:
                 raise
             except httpx.TimeoutException as e:
-                raise BackendError(gettext("The WebDAV server didn't answer in time. Please try again later.")) from e
+                raise _too_slow() from e
             except httpx.TooManyRedirects as e:
                 raise BackendError(gettext("The WebDAV server redirected too many times.")) from e
             except httpx.StreamConsumed as e:
-                raise BackendError(gettext("The WebDAV server wants a new login. Please upload again.")) from e
+                raise _AskedAgain(gettext("The WebDAV server wants a new login. Please upload again.")) from e
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as e:
                 if not again:
                     raise BackendError(gettext("Couldn't connect to the WebDAV server: %(error)s: %(detail)s") % {"error": type(e).__name__, "detail": e}) from e
@@ -663,19 +688,22 @@ class WebDAVDriver(StorageDriver):
     def _propfind(self, path: str, depth: int, *, folder: bool = False) -> tuple[_Resource | None, dict[str, _Resource]]:
         """split_listing() of a PROPFIND of `path`. `folder` asks for it with "/" at the end, which Apache answers
         without a redirect; a 400 to that (Apache's for a file asked for so) asks again without. Every page of a
-        listing is read (Jianguoyun's have 750 entries), at most MAX_PAGES of them and MAX_LISTING bytes."""
+        listing is read (Jianguoyun's have 750 entries), at most MAX_PAGES of them and MAX_LISTING bytes, in
+        CALL_SECONDS in all: each read had 60 s, and a server answering slowly but steadily held a listing (and the
+        admin waiting on 测试连接) as long as it liked (STOR-07's kind)."""
+        ends = time.monotonic() + CALL_SECONDS
         plain = self._url(path)
         url = self._url(path, folder=folder)
-        response = self._ask(url, depth)
+        response = self._ask(url, depth, ends)
         if url != plain and response.status_code == 400:
             http.drain(response)
-            response = self._ask(plain, depth)
+            response = self._ask(plain, depth, ends)
         here = str(response.url)  # where the folder is, after redirects: every page is matched against it
         itself, children, left = None, {}, MAX_LISTING
         for page in range(MAX_PAGES):
             if page:
-                response = self._ask(following, depth)
-            resources, left = self._read_multistatus(response, left)
+                response = self._ask(following, depth, ends)
+            resources, left = self._read_multistatus(response, left, ends)
             found, more = split_listing(resources, here)
             itself = found if itself is None else itself
             children.update(more)
@@ -684,14 +712,15 @@ class WebDAVDriver(StorageDriver):
                 return itself, children
         raise BackendError(gettext("This folder's listing is too large."))
 
-    def _ask(self, url: str, depth: int) -> httpx.Response:
+    def _ask(self, url: str, depth: int, ends: float) -> httpx.Response:
         """The answer to a PROPFIND of `url`, after the redirects it follows itself, each a new request with the
         same method and body, Digest answering for its URL (httpx sends the answer for the first one, which Apache
         refuses with 400, and makes a 302 or 303 a GET). A redirect to the path asked for with "/" goes there on
         the URL's origin, whatever its Location names: behind a proxy that does TLS, Apache's says http://. Other
-        redirects are followed on the origin only; one that leaves it is given back, for the caller to report."""
+        redirects are followed on the origin only; one that leaves it is given back, for the caller to report.
+        All of it by `ends`."""
         for _hop in range(self._client.max_redirects + 1):
-            response = self._send("PROPFIND", url, content=_PROPFIND,
+            response = self._send("PROPFIND", url, content=_PROPFIND, ends=ends,
                                   headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"})
             location = response.headers.get("location") if response.status_code in (301, 302, 303, 307, 308) else None
             if not location:
@@ -701,7 +730,7 @@ class WebDAVDriver(StorageDriver):
                 target = asked.join(location)
             except httpx.InvalidURL:
                 return response
-            with contextlib.suppress(httpx.HTTPError):
+            with contextlib.suppress(httpx.HTTPError), http.cut_off(response, ends):
                 response.read()  # at most UNUSED_BODY_MAX: the connection can serve the next request
             response.close()
             if target.path == asked.path + "/" and not asked.query:
@@ -712,19 +741,22 @@ class WebDAVDriver(StorageDriver):
                 return response
         raise BackendError(gettext("The WebDAV server redirected too many times."))
 
-    def _read_multistatus(self, response: httpx.Response, left: int) -> tuple[list[_Resource], int]:
-        """The resources of a PROPFIND's answer, and what is left of the `left` bytes a listing may still have;
-        closes the answer."""
+    def _read_multistatus(self, response: httpx.Response, left: int, ends: float) -> tuple[list[_Resource], int]:
+        """The resources of a PROPFIND's answer, read by `ends`, and what is left of the `left` bytes a listing may
+        still have; closes the answer."""
         try:
             if response.status_code != 207:
                 http.drain(response)
                 raise self._status_error(response)
             body = _Counted(response.iter_bytes())
             try:
-                resources = parse_multistatus(body, left)
+                with http.cut_off(response, ends):
+                    resources = parse_multistatus(body, left)
             except _BadXML as e:
                 raise BackendError(gettext("The WebDAV server's answer isn't valid XML: %(detail)s") % {"detail": e}) from None
             except httpx.HTTPError as e:
+                if time.monotonic() >= ends:
+                    raise _too_slow() from None
                 raise BackendError(gettext("Reading the WebDAV server's answer failed: %(detail)s") % {"detail": e}) from e
         finally:
             response.close()
@@ -863,6 +895,13 @@ class WebDAVDriver(StorageDriver):
             # answer is known now, the data goes again.
             if start is None:
                 raise BackendError(gettext("The WebDAV server asked for Digest login, which is now used. Please upload again.")) from None
+            data.seek(start)
+            response = self._send("PUT", url, content=_upload_chunks(data, size), headers=headers, timeout=timeout)
+        except _AskedAgain:
+            # The server took the data, then asked for a new Digest answer (its nonce had expired): httpx has it now,
+            # and the data goes again, once.
+            if start is None:
+                raise
             data.seek(start)
             response = self._send("PUT", url, content=_upload_chunks(data, size), headers=headers, timeout=timeout)
         http.drain(response)

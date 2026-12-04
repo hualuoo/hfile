@@ -221,7 +221,7 @@ def _ends_with_dot(name: str) -> bool:
 
 
 def _too_slow() -> BackendError:
-    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.", "The storage didn't finish answering in %(seconds)s seconds. Please try again later.", CALL_SECONDS) % {"seconds": format(CALL_SECONDS, "g")})
+    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.", "The storage didn't finish answering in %(seconds)s seconds. Please try again later.", int(CALL_SECONDS)) % {"seconds": format(CALL_SECONDS, "g")})
 
 
 @dataclasses.dataclass(frozen=True)

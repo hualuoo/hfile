@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import threading
 import time
 import unittest
 import urllib.parse
+import warnings
 from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import http
+from apps.storages.drivers import autoindex, http
 from apps.storages.drivers.autoindex import AutoIndexDriver
 from apps.storages.drivers.base import AuthError, BackendError, DriverError, NotFound
 from apps.storages.tests.contract import EMPTY_FOLDER, READ_ONLY_TREE, ReadOnlyContract
@@ -170,6 +172,39 @@ class AutoIndexTests(unittest.TestCase):
         fake.charset = "utf8mb4"
         self.assertEqual([e.name for e in AutoIndexDriver({"url": fake.url}).list("/")], ["中文.txt"])
 
+    def test_charsets_that_arent_text_encodings(self):
+        """Python knows base64, hex, zlib and rot13, but they aren't text encodings; undefined and idna won't decode
+        with errors replaced: the page's decode raised LookupError or UnicodeError, and the listing was a 500. Such a
+        page is read as UTF-8, as one in an encoding Python doesn't know."""
+        fake = self.serve({"/中文.txt": b"a"})
+        for charset in ("base64", "hex", "zlib", "rot13", "undefined", "idna"):
+            with self.subTest(charset=charset):
+                fake.charset = charset
+                d = AutoIndexDriver({"url": fake.url})
+                self.addCleanup(d.close)
+                self.assertEqual([e.name for e in d.list("/")], ["中文.txt"])
+
+    def test_numbers_too_long_for_a_size(self):
+        """Python's int() refuses more than 4300 digits (ValueError): a size column or a cell's data-size that long
+        made the listing a 500. A number with more digits than a size has (19: 2**63 has 19) is no size; HEAD tells."""
+        long = "1" * 5000
+        pages = {"/pub/": (f'<a href="a.bin">a.bin</a> 17-Nov-2026 12:00 {long}\n'
+                           f'<a href="b.bin">b.bin</a> 17-Nov-2026 12:00 1234567890123456789\n').encode(),
+                 "/cells/": f'<table><tr><td><a href="c.bin">c.bin</a></td><td data-size="{long}">1</td></tr></table>'.encode()}
+
+        def handle(req):
+            if req.path in pages:
+                return Response(200, pages[req.path], {"Content-Type": "text/html"})
+            return Response(200, b"", {"Content-Length": "7"})
+
+        server = FakeServer(handle).start()
+        self.addCleanup(server.close)
+        for folder, sizes in (("/pub/", [("a.bin", 7), ("b.bin", 1234567890123456789)]), ("/cells/", [("c.bin", 7)])):
+            with self.subTest(folder=folder):
+                d = AutoIndexDriver({"url": server.url + folder})
+                self.addCleanup(d.close)
+                self.assertEqual(sorted((e.name, e.size) for e in d.list("/")), sizes)
+
     def test_a_password_in_the_address(self):
         for url in ("https://u:p@nas.example.com/pub/", "https://u@nas.example.com/pub/"):
             with self.subTest(url=url):
@@ -302,6 +337,69 @@ class AutoIndexTests(unittest.TestCase):
         with self.assertRaises(BackendError):
             Impatient({"url": server.url + "/pub/"}).list("/")
         self.assertLess(time.monotonic() - start, 4)
+
+    def test_the_message_counts_whole_seconds(self):
+        """ngettext() of a float (page_seconds) warns, DeprecationWarning, and a later Python may refuse it: the count
+        is an int; the message shows the seconds as before."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertIn("60", autoindex._too_slow(AutoIndexDriver.page_seconds).message)
+            self.assertIn("0.5", autoindex._too_slow(0.5).message)
+
+    def test_heads_share_the_listings_time(self):
+        """K06: the HEADs that look for the sizes a page doesn't give had 60 s for each read, after the page's own time:
+        a server slow to answer them held a listing (and 测试连接) for minutes. They have what is left of the page's
+        time; one that would start later isn't sent, and the sizes not found by then are unknown. A file's own HEAD
+        (stat) has page_seconds too."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        heads = []
+
+        def handle(req):
+            if req.path == "/pub/":
+                links = "".join(f'<a href="f{n}.bin">f{n}.bin</a>\n' for n in range(6))
+                return Response(200, links.encode(), {"Content-Type": "text/html"})
+            heads.append(req.path)
+            release.wait(10)
+            return Response(200, b"", {"Content-Length": "7"})
+
+        server = FakeServer(handle).start()
+        self.addCleanup(server.close)
+
+        class Impatient(AutoIndexDriver):
+            page_seconds = 1.0
+            head_threads = 2
+
+        d = Impatient({"url": server.url + "/pub/"})
+        self.addCleanup(d.close)
+        start = time.monotonic()
+        self.assertEqual({e.size for e in d.list("/")}, {None})
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertLess(len(heads), 6)
+        start = time.monotonic()
+        self.assertIsNone(d.stat("/f5.bin").size)  # the listing is kept: only the file's HEAD
+        self.assertLess(time.monotonic() - start, 4)
+
+    def test_odd_times_from_head(self):
+        """A Last-Modified whose offset has many digits made email.utils raise OverflowError, and the listing was a
+        500. One with -0000 (RFC 2822: the zone isn't known) came without a zone and was taken as this machine's
+        local time, 8 hours off (an error on Windows before 1970): it is UTC, as the listing's own times are."""
+        stamps = {"/pub/far.bin": "Fri, 31 Dec 9999 23:59:59 +99999999999999999999",
+                  "/pub/zone.bin": "Tue, 17 Nov 2026 12:00:00 -0000"}
+
+        def handle(req):
+            if req.path == "/pub/":
+                return Response(200, b'<a href="far.bin">far.bin</a>\n<a href="zone.bin">zone.bin</a>\n',
+                                {"Content-Type": "text/html"})
+            return Response(200, b"", {"Content-Length": "5", "Last-Modified": stamps[req.path]})
+
+        server = FakeServer(handle).start()
+        self.addCleanup(server.close)
+        d = AutoIndexDriver({"url": server.url + "/pub/"})
+        self.addCleanup(d.close)
+        entries = {e.name: e for e in d.list("/")}
+        self.assertEqual((entries["far.bin"].size, entries["far.bin"].modified), (5, None))
+        self.assertEqual(entries["zone.bin"].modified, datetime.datetime(2026, 11, 17, 12, 0, tzinfo=datetime.timezone.utc))
 
 
 

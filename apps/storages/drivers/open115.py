@@ -403,7 +403,8 @@ def _xml(content: bytes) -> ElementTree.Element | None:
         return None
     try:
         return ElementTree.fromstring(content)
-    except (ElementTree.ParseError, LookupError):  # LookupError: an encoding Python doesn't know (STOR-04)
+    # LookupError: an encoding Python doesn't know; ValueError: a multi-byte one expat can't read (GBK) (STOR-04).
+    except (ElementTree.ParseError, LookupError, ValueError):
         return None
 
 

@@ -150,6 +150,9 @@ class StubSFTP(paramiko.SFTPServerInterface):
         return SFTP_OK if result is None else result
 
     def list_folder(self, path):
+        if "slow" in os.fsdecode(path):
+            time.sleep(3)  # a server that takes its time to list a folder
+
         def listing():
             real = self._real(path)
             out = []
@@ -534,6 +537,22 @@ class SFTPBehaviourTests(ServerMixin, unittest.TestCase):
             self.driver(port=self.stalled_server()).list("/")
         self.assertIn("超时", caught.exception.message)
 
+    def test_the_handshake_message_counts_whole_seconds(self):
+        """ngettext() of a float (TIMEOUT, 30.0) warns, DeprecationWarning, and a later Python may refuse it: the count
+        is an int; the message shows the seconds as before."""
+        counts = []
+        ngettext = sftp_module.ngettext
+
+        def counting(singular, plural, number):
+            counts.append(number)
+            return ngettext(singular, plural, number)
+
+        with mock.patch.object(sftp_module, "TIMEOUT", 0.5), mock.patch.object(sftp_module, "ngettext", counting), \
+                self.assertRaises(BackendError) as caught:
+            self.driver(port=self.stalled_server()).list("/")
+        self.assertIn("0.5", caught.exception.message)
+        self.assertEqual([type(count) for count in counts], [int])
+
     @linux_server
     def test_delete_does_not_follow_links(self):
         self.put("/target/keep.txt", b"keep")
@@ -595,6 +614,19 @@ class SFTPBehaviourTests(ServerMixin, unittest.TestCase):
                 d.list("/d")
         self.assertIn("超时", str(caught.exception))
         self.assertEqual(d._pool._idle, [])  # that connection isn't reused
+
+    def test_a_listing_has_its_time_in_all(self):
+        """K06 (STOR-07's kind): each reply had 30 s, and a listing or a stat nothing more: a server answering slowly
+        held them, and the admin's 测试连接, as long as it liked. They have CALL_SECONDS in all; the connection cut
+        off then isn't used again."""
+        self.d.mkdir("/slow")
+        with mock.patch.object(sftp_module, "CALL_SECONDS", 0.5):
+            started = time.monotonic()
+            with self.assertRaises(BackendError) as caught:
+                self.d.list("/slow")
+            self.assertLess(time.monotonic() - started, 2.5)
+        self.assertIn("秒内没有回答完", caught.exception.message)
+        self.assertEqual(self.names("/"), ["slow"])  # on a new connection
 
     @linux_server
     def test_backslashes(self):

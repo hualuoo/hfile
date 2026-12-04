@@ -6,8 +6,10 @@ HFILE_CONFIG=... python -B manage.py test apps.storages.tests.test_driver_url_tr
 from __future__ import annotations
 
 import base64
+import datetime
 import gzip
 import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
@@ -139,6 +141,18 @@ class URLTreeTests(unittest.TestCase):
         self.assertEqual(d.open("/x.bin").read(), b"x" * 100)
         self.assertIsNone(d.download_url("/x.bin", filename="x.bin"))  # the site sends it: never hand them out
 
+    def test_a_password_in_an_address_isnt_saved(self):
+        """K10: a user name and password written in an address were kept as they are in the tree, which isn't a
+        secret setting: unencrypted, for every admin who opens the form, in drafts and in backups. The form refuses
+        them, as the directory listing's does; a tree saved with them still works (the test above)."""
+        for tree, line in (("x.bin:https://alice:s3cret@files.example/x.bin", 1),
+                           ("d:\n  https://alice@files.example/y.bin", 2)):
+            with self.subTest(tree=tree):
+                errors = URLTreeDriver.validate_config({"tree": tree})
+                self.assertIn(f"第 {line} 行", errors.get("tree", ""))
+                self.assertIn("用户名或密码", errors["tree"])
+        self.assertEqual(URLTreeDriver.validate_config({"tree": "x.bin:https://files.example/x.bin?user=a@b"}), {})
+
     def test_precompressed_files(self):
         data = b"".join(b"log line %d\n" % n for n in range(5000))
         self.files.files["/app.log"] = data
@@ -162,6 +176,67 @@ class URLTreeTests(unittest.TestCase):
         for _ in range(3):
             self.assertEqual({e.name: e.size for e in d.list("/")}, {"gone.txt": None, "x.bin": 100})
         self.assertEqual(self.files.heads, 2)
+
+    def test_odd_times_from_head(self):
+        """A Last-Modified whose offset has many digits made email.utils raise OverflowError: stat() and a listing that
+        asks for sizes were a 500 (123's direct links too). One with -0000 (RFC 2822: the zone isn't known) came
+        without a zone and was taken as this machine's local time, 8 hours off (an error on Windows before 1970): it
+        is UTC, as WebDAV and S3 take it."""
+        stamps = {"/far.bin": "Fri, 31 Dec 9999 23:59:59 +99999999999999999999",
+                  "/zone.bin": "Tue, 17 Nov 2026 12:00:00 -0000"}
+        server = FakeServer(lambda req: Response(200, b"", {"Content-Length": "5", "Last-Modified": stamps[req.path]}))
+        server.start()
+        self.addCleanup(server.close)
+        tree = f"{server.url}/far.bin\n{server.url}/zone.bin"
+        d = URLTreeDriver({"tree": tree})
+        self.addCleanup(d.close)
+        far = d.stat("/far.bin")
+        self.assertEqual((far.size, far.modified), (5, None))
+        self.assertEqual(d.stat("/zone.bin").modified, datetime.datetime(2026, 11, 17, 12, 0, tzinfo=datetime.timezone.utc))
+        listed = URLTreeDriver({"tree": tree, "head_sizes": True})
+        self.addCleanup(listed.close)
+        self.assertEqual({e.name: e.size for e in listed.list("/")}, {"far.bin": 5, "zone.bin": 5})
+
+    def test_heads_have_their_time_in_all(self):
+        """K06: a HEAD had 60 s for each read and for each of its redirects, and a listing's HEADs nothing more: a
+        server slow to answer them, or one that redirects slowly, held stat(), a listing that asks for sizes and
+        测试连接 for minutes. A stat's HEAD has head_seconds in all, its redirects included; a listing's HEADs share
+        them; one that would start later isn't sent, and the sizes not found by then are unknown."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        asked = []
+
+        def handle(req):
+            asked.append(req.path)
+            if req.path.startswith("/hop"):  # a redirect a little slowly, without end
+                time.sleep(0.3)
+                return Response(302, b"", {"Location": f"/hop{len(asked)}"})
+            release.wait(10)
+            return Response(200, b"", {"Content-Length": "7"})
+
+        server = FakeServer(handle).start()
+        self.addCleanup(server.close)
+
+        class Impatient(URLTreeDriver):
+            head_seconds = 1.0
+            head_threads = 2
+
+        tree = "\n".join(f"{server.url}/f{n}.bin" for n in range(6))
+        d = Impatient({"tree": tree, "head_sizes": True})
+        self.addCleanup(d.close)
+        start = time.monotonic()
+        self.assertEqual({e.size for e in d.list("/")}, {None})
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertLess(len(asked), 6)
+        d = Impatient({"tree": f"{server.url}/slow.bin\n{server.url}/hop0"})
+        self.addCleanup(d.close)
+        for name in ("slow.bin", "hop0"):
+            with self.subTest(name=name):
+                asked.clear()
+                start = time.monotonic()
+                self.assertIsNone(d.stat("/" + name).size)
+                self.assertLess(time.monotonic() - start, 4)
+        self.assertLess(len(asked), 8)  # of the 21 hops httpx follows
 
     def test_addresses_httpx_refuses(self):
         for address in ("http://host:abc/x.iso", "http://host:80:80/x.iso", "http://host/\x7fx.iso"):

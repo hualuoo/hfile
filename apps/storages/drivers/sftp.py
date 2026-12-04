@@ -23,7 +23,9 @@ Params
 Connections
     Connections come from a pool of at most `max_connections` SSH connections. Reads and writes are
     pipelined (16 requests of 32 KiB in flight), so a long round trip doesn't slow a transfer down
-    to one packet per round trip.
+    to one packet per round trip. Each reply has TIMEOUT; a listing or a stat has CALL_SECONDS in all,
+    after which its connection is shut down (transfers, and changes such as deleting a large folder,
+    take as long as they take).
 
 Changes
     Deleting a folder deletes the links in it, never what they point to: each folder is checked with
@@ -119,6 +121,7 @@ from .pool import Pool
 log = logging.getLogger("hfile.storage.sftp")
 
 TIMEOUT = 30.0  # seconds: connecting, the SSH handshake, each reply
+CALL_SECONDS = 60.0  # a listing or a stat has this long in all (SFTPDriver._session)
 KEEPALIVE = 30  # seconds between SSH keepalives on idle connections
 BLOCK = 32 * 1024  # bytes per read or write request (what every server accepts)
 CHUNK = 256 * 1024  # bytes per chunk of a download
@@ -223,6 +226,34 @@ class _Connection:
             self.sftp.close()
         with contextlib.suppress(Exception):
             self.transport.close()
+
+
+@contextlib.contextmanager
+def _cut_off(conn: _Connection, ends: float | None) -> Iterator[None]:
+    """While the block runs, a watchdog shuts the SSH connection down at `ends` (a time.monotonic()), as
+    http.cut_off() does an HTTP answer's: each reply has TIMEOUT, which a server answering slowly but steadily never
+    runs into. Nothing without `ends`."""
+    if ends is None:
+        yield
+        return
+
+    def shut_down():
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(conn.transport.sock, socket.SHUT_RDWR)
+
+    watchdog = threading.Timer(max(ends - time.monotonic(), 0.0), shut_down)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+
+
+def _too_slow() -> BackendError:
+    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.",
+                                 "The storage didn't finish answering in %(seconds)s seconds. Please try again later.",
+                                 int(CALL_SECONDS)) % {"seconds": format(CALL_SECONDS, "g")})
 
 
 def _status(msg: paramiko.Message) -> tuple[int, str]:
@@ -551,7 +582,7 @@ class SFTPDriver(StorageDriver):
                     raise
             if not transport.initial_kex_done:
                 # start_client() gives up quietly when time is up; the next call said "No existing session" (STOR-13).
-                raise BackendError(ngettext("The SFTP server %(host)s:%(port)s didn't finish the handshake within %(seconds)s second (timed out). Please check the address and port, or try again later.", "The SFTP server %(host)s:%(port)s didn't finish the handshake within %(seconds)s seconds (timed out). Please check the address and port, or try again later.", TIMEOUT) % {"host": self._host, "port": self._port, "seconds": format(TIMEOUT, "g")})
+                raise BackendError(ngettext("The SFTP server %(host)s:%(port)s didn't finish the handshake within %(seconds)s second (timed out). Please check the address and port, or try again later.", "The SFTP server %(host)s:%(port)s didn't finish the handshake within %(seconds)s seconds (timed out). Please check the address and port, or try again later.", int(TIMEOUT)) % {"host": self._host, "port": self._port, "seconds": format(TIMEOUT, "g")})
             self._check_host_key(transport.get_remote_server_key())
             self._login(transport, key)
             try:
@@ -662,18 +693,24 @@ class SFTPDriver(StorageDriver):
         return e, True
 
     @contextlib.contextmanager
-    def _session(self) -> Iterator[paramiko.SFTPClient]:
+    def _session(self, ends: float | None = None) -> Iterator[paramiko.SFTPClient]:
+        """A connection from the pool for the block; with `ends` (a time.monotonic()), the block has until then: a
+        listing or a stat (each reply has TIMEOUT, which a server answering slowly but steadily never runs into)."""
         conn = self._pool.acquire()
         broken = False
         try:
-            yield conn.sftp
+            with _cut_off(conn, ends):
+                yield conn.sftp
         except BaseException as e:
             error, broken = self._error(e)
+            if ends is not None and time.monotonic() >= ends and not isinstance(e, DriverError):
+                error, broken = _too_slow(), True  # the watchdog shut the connection down
             if error is e:
                 raise
             raise error from e
         finally:
-            self._pool.release(conn, broken=broken or conn.broken)
+            # One the watchdog may have shut down as the block ended isn't used again either.
+            self._pool.release(conn, broken=broken or conn.broken or (ends is not None and time.monotonic() >= ends))
 
     # -- paths
 
@@ -744,7 +781,8 @@ class SFTPDriver(StorageDriver):
 
     def list(self, path: str) -> list[Entry]:
         remote = self._remote(path)
-        with self._session() as sftp:
+        ends = time.monotonic() + CALL_SECONDS
+        with self._session(ends) as sftp:
             try:
                 items = self._listdir(sftp, remote)
             except OSError:
@@ -777,11 +815,13 @@ class SFTPDriver(StorageDriver):
                         continue
                 if _kind(attrs) in (st.S_IFDIR, st.S_IFREG):
                     entries.append(_entry(paths.join(path, name), attrs))
+            if time.monotonic() >= ends:
+                raise _too_slow()  # cut off between two links, the rest looked like links that lead nowhere
             return entries
 
     def stat(self, path: str) -> Entry:
         remote = self._remote(path)
-        with self._session() as sftp:
+        with self._session(time.monotonic() + CALL_SECONDS) as sftp:
             attrs = self._stat_or_none(sftp, remote)
             if attrs is None:
                 if path == paths.ROOT:

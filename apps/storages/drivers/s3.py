@@ -17,7 +17,8 @@ Requests
     the query for presigned URLs. Upload bodies are sent as UNSIGNED-PAYLOAD with a Content-Length and checked against
     the returned ETag (MD5) where the service gives one; small XML bodies are hashed. Accept-Encoding goes unsigned:
     Google Cloud Storage's front end adds to it. Transient failures (connection errors, 5xx, SlowDown) are retried when
-    the request body can be sent again; a RequestTimeTooSkewed answer corrects our clock. A call that reads its answer
+    the request body can be sent again; a RequestTimeTooSkewed answer corrects our clock by its Date, when that is
+    within a day of our clock (one further off is for the admin to set right). A call that reads its answer
     whole has CALL_SECONDS in all, retries included (not uploads, copies and the end of a multipart upload, which take
     as long as they take).
 
@@ -116,6 +117,7 @@ CHUNK = 256 * KiB  # downloads are streamed in pieces of this size
 MAX_XML = 16 * MiB  # largest XML answer we read (a page of 1000 long keys is ~1.5 MB)
 CALL_SECONDS = 60.0  # a call that reads its answer whole, tries again included (S3Client.request)
 MAX_ERROR_BODY = 64 * KiB
+MAX_SKEW_SECONDS = 24 * 3600  # our clock is set by a storage's Date that far off at most (S3Client.send)
 
 
 # --- Signature Version 4 ------------------------------------------------------------------------
@@ -366,7 +368,7 @@ def _http_date(value: str | None) -> datetime.datetime | None:
         return None
     try:
         parsed = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: an offset of many digits (STOR-05)
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
 
@@ -424,7 +426,7 @@ def _text(element: ET.Element, name: str) -> str:
 
 
 def _too_slow() -> BackendError:
-    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.", "The storage didn't finish answering in %(seconds)s seconds. Please try again later.", CALL_SECONDS) % {"seconds": format(CALL_SECONDS, "g")})
+    return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.", "The storage didn't finish answering in %(seconds)s seconds. Please try again later.", int(CALL_SECONDS)) % {"seconds": format(CALL_SECONDS, "g")})
 
 
 def read_limited(response: httpx.Response, limit: int) -> bytes:
@@ -744,6 +746,10 @@ class S3Client:
                 error = self._error(response, method)
             code = getattr(error, "code", "")
             server = _http_date(response.headers.get("date"))
+            if server is not None and abs(server.timestamp() - time.time()) > MAX_SKEW_SECONDS:
+                # Not the time (a proxy's Date, say): set by 31 Dec 9999 23:59:59 -2359, our clock was in the year
+                # 10000, no request could be signed (ValueError) to set it back, nor any link.
+                server = None
             skewed = (server is not None and response.status_code == 403  # HEAD answers carry no code
                       and abs(server.timestamp() - time.time() - self.clock_offset) > 900)
             if (code in ("RequestTimeTooSkewed", "RequestExpired") or skewed) and not skew_fixed:

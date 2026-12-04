@@ -8217,7 +8217,8 @@ msgid "the web server"
 msgstr "网页服务器"
 
 #: apps/storages/drivers/autoindex.py apps/storages/drivers/azure_blob.py
-#: apps/storages/drivers/s3.py apps/storages/drivers/smb.py
+#: apps/storages/drivers/ftp.py apps/storages/drivers/s3.py
+#: apps/storages/drivers/sftp.py apps/storages/drivers/smb.py
 #, python-format
 msgid ""
 "The storage didn't finish answering in %(seconds)s second. Please try again "
@@ -14433,6 +14434,16 @@ msgstr ""
 #, python-format
 msgid "Line %(line)s: the address isn't a valid web address."
 msgstr "第 %(line)s 行：地址不是有效的网址。"
+
+#: apps/storages/drivers/url_tree.py
+#, python-format
+msgid ""
+"Line %(line)s: the address can't contain a user name or password: they would "
+"be saved unencrypted. For a server that asks for a password, use \"Web "
+"server directory listing\" or WebDAV."
+msgstr ""
+"第 %(line)s 行：地址里不能带用户名或密码：它们会不加密地存在设置里。要密码的"
+"服务器请用「网页服务器的目录列表」或 WebDAV。"
 
 #: apps/storages/drivers/url_tree.py
 #, python-format

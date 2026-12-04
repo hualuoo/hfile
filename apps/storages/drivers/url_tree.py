@@ -13,7 +13,9 @@ Paths
     named after the address's last segment; without a size (in bytes) it is asked for with HEAD when the file
     is looked at by itself, and in listings too with `head_sizes` (`head_threads` at a time, at most
     `head_limit` a listing). HEAD asks for no compression (a compressed answer's length isn't the file's: no
-    size then); what it says is kept `cache_ttl` seconds, that it failed `failure_ttl` seconds.
+    size then); what it says is kept `cache_ttl` seconds, that it failed `failure_ttl` seconds. A file's HEAD
+    has `head_seconds` in all, redirects included, and a listing's HEADs share them: the sizes not found by
+    then are unknown.
 
 Requests
     The client is guarded (http.client(guard=True)): a file whose address is on the Internet may not lead into
@@ -22,17 +24,20 @@ Requests
 
 Downloads
     The address itself, with the Range: download_url() is the address (the browser fetches it from its
-    server), unless it has a user name or password in it (they would go to every browser: the site sends the
-    file then); open() fetches it from here, following redirects, without HEAD (the answer gives the file's
-    length). An answer that is an error is read to its end when it is short (http.drain()), so that its
-    connection can be used again; a longer one is cut off. (A HEAD's answer has no body.)
+    server), unless it has a user name or password in it (the settings refuse them, but a tree saved with
+    them still works; they would go to every browser: the site sends the file then); open() fetches it from
+    here, following redirects, without HEAD (the answer gives the file's length). An answer that is an error
+    is read to its end when it is short (http.drain()), so that its connection can be used again; a longer
+    one is cut off. (A HEAD's answer has no body.)
 """
 
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import email.utils
 import re
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
@@ -47,6 +52,7 @@ from .base import BackendError, DriverError, Entry, NotADirectory, NotFound, Par
 
 SERVICE = gettext_lazy("the web server")
 _ADDRESS = re.compile(r"https?://\S+$")
+_ENDS = "hfile.ends"  # a request's extension: when its answer must have come, redirects included (_in_time)
 
 
 def _userinfo(url: str) -> bool:
@@ -70,6 +76,31 @@ def _invalid_address() -> DriverError:
                                "source's settings."))
 
 
+def _http_date(value: str | None) -> datetime.datetime | None:
+    """The time of a Last-Modified header; None when it can't be read (an offset of many digits is an OverflowError
+    in email.utils). One without a zone ("-0000": RFC 2822's unknown zone) is UTC, not this machine's local time."""
+    if not value:
+        return None
+    try:
+        moment = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)
+
+
+def _in_time(request: httpx.Request) -> None:
+    """A request hook: a request with the extension _ENDS (a time.monotonic()), and each redirect it follows, waits
+    for the server only until then, and one that would start later isn't sent. httpx's timeouts are for each read,
+    the same for every redirect."""
+    ends = request.extensions.get(_ENDS)
+    if ends is None:
+        return
+    left = ends - time.monotonic()
+    if left <= 0:
+        raise httpx.ConnectTimeout("No time left for the request.", request=request)
+    request.extensions["timeout"] = httpx.Timeout(min(http.TIMEOUT, left), connect=min(http.CONNECT_TIMEOUT, left)).as_dict()
+
+
 @dataclasses.dataclass
 class _Folder:
     children: dict[str, _Folder | _File] = dataclasses.field(default_factory=dict)
@@ -81,8 +112,11 @@ class _File:
     size: int | None
 
 
-def parse_tree(text: Any) -> tuple[_Folder, list[str]]:
-    """The tree of the `tree` param, and what is wrong with it (messages naming the lines)."""
+def parse_tree(text: Any, *, saving: bool = False) -> tuple[_Folder, list[str]]:
+    """The tree of the `tree` param, and what is wrong with it (messages naming the lines). `saving` (the form):
+    an address with a user name or password is wrong too. The tree isn't a secret setting, so they would be kept
+    unencrypted, for every admin who opens the form, in drafts and in backups; a tree saved with them still works
+    (download_url() doesn't give them out)."""
     root = _Folder()
     stack: list[_Folder] = [root]  # the folders of the levels so far
     errors: list[str] = []
@@ -111,6 +145,11 @@ def parse_tree(text: Any) -> tuple[_Folder, list[str]]:
             url = address.group(0)
             if not _usable_address(url):
                 errors.append(gettext("Line %(line)s: the address isn't a valid web address.") % {"line": number})
+                continue
+            if saving and _userinfo(url):
+                errors.append(gettext("Line %(line)s: the address can't contain a user name or password: they would "
+                                      "be saved unencrypted. For a server that asks for a password, use \"Web server "
+                                      "directory listing\" or WebDAV.") % {"line": number})
                 continue
             if not name:
                 name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rstrip("/").rpartition("/")[2])
@@ -151,10 +190,11 @@ class URLTreeDriver(StorageDriver):
     has_folders = True
     can_write = False
 
-    # Tuning: the HEADs of a listing (see the module's docstring), the seconds a size from HEAD is kept, and that a
-    # HEAD failed.
+    # Tuning: the HEADs of a listing (see the module's docstring), the seconds a HEAD (or a listing's HEADs together)
+    # may take, a size from HEAD is kept, and that a HEAD failed.
     head_limit: ClassVar[int] = 64
     head_threads: ClassVar[int] = 8
+    head_seconds: ClassVar[float] = 60.0
     cache_ttl: ClassVar[float] = 300.0
     failure_ttl: ClassVar[float] = 60.0
 
@@ -162,7 +202,7 @@ class URLTreeDriver(StorageDriver):
         super().__init__(config, on_update=on_update)
         self._tree, _ = parse_tree(self.config.get("tree"))
         self._head_sizes = bool(self.config.get("head_sizes"))
-        self._http = http.client(guard=True)
+        self._http = http.client(guard=True, event_hooks={"request": [_in_time]})
         self._sizes = TTLCache(4096, self.cache_ttl)  # address -> (size, modified) from HEAD
         self._failed = TTLCache(4096, self.failure_ttl)  # address -> the DriverError its HEAD gave
 
@@ -173,7 +213,7 @@ class URLTreeDriver(StorageDriver):
 
     @classmethod
     def validate_config(cls, config: Mapping[str, Any]) -> dict[str, str]:
-        _, errors = parse_tree(config.get("tree"))
+        _, errors = parse_tree(config.get("tree"), saving=True)
         return {"tree": " ".join(errors)} if errors else {}
 
     # -- requests
@@ -191,17 +231,20 @@ class URLTreeDriver(StorageDriver):
         The tree's link; a subclass may sign it (123's direct links)."""
         return file.url
 
-    def _head(self, file: _File) -> tuple[int | None, Any]:
+    def _head(self, file: _File, ends: float) -> tuple[int | None, Any]:
+        """(size, time) of `file` from HEAD by `ends`; (None, None) when there is no time left."""
         cached = self._sizes.get(file.url)
         if cached is not None:
             return cached
         failed = self._failed.get(file.url)
         if failed is not None:
             raise type(failed)(failed.message)
+        if time.monotonic() >= ends:
+            return None, None  # not asked: nothing to remember
         try:
             try:
                 response = self._http.head(self._address(file), headers={"Accept-Encoding": "identity"},
-                                           follow_redirects=True, extensions=http.configured(file.url))
+                                           follow_redirects=True, extensions={**http.configured(file.url), _ENDS: ends})
             except httpx.InvalidURL:
                 raise _invalid_address() from None
             except httpx.HTTPError as error:
@@ -211,12 +254,7 @@ class URLTreeDriver(StorageDriver):
         except DriverError as error:
             self._failed.put(file.url, error)
             raise
-        modified = None
-        if response.headers.get("last-modified"):
-            try:
-                modified = email.utils.parsedate_to_datetime(response.headers["last-modified"])
-            except (TypeError, ValueError):
-                modified = None
+        modified = _http_date(response.headers.get("last-modified"))
         encoding = response.headers.get("content-encoding", "").strip().lower()
         size = as_int(response.headers.get("content-length")) if encoding in ("", "identity") else None  # else the .gz's
         found = (size, modified)
@@ -230,14 +268,15 @@ class URLTreeDriver(StorageDriver):
             return DriverError(gettext("The web server refused access (HTTP %(status)s); the link may have expired.") % {"status": response.status_code})
         return BackendError(gettext("The web server failed (HTTP %(status)s). Please try again later.") % {"status": response.status_code})
 
-    def _entry(self, path: str, node: _Folder | _File, *, ask: bool) -> Entry:
+    def _entry(self, path: str, node: _Folder | _File, *, ends: float | None = None) -> Entry:
+        """The entry of `node`; a file's size it doesn't know is asked for with HEAD by `ends` (None: not asked)."""
         name = paths.name(path) if path != paths.ROOT else ""
         if isinstance(node, _Folder):
             return Entry(name=name, path=path, is_dir=True)
         size, modified = node.size, None
-        if ask and size is None:
+        if ends is not None and size is None:
             try:
-                size, modified = self._head(node)
+                size, modified = self._head(node, ends)
             except DriverError:
                 pass  # shown without a size
         return Entry(name=name, path=path, is_dir=False, size=size, modified=modified)
@@ -250,19 +289,20 @@ class URLTreeDriver(StorageDriver):
             raise NotADirectory()
         items = [(paths.join(path, name), child) for name, child in node.children.items()]
         if not self._head_sizes:
-            return [self._entry(child_path, child, ask=False) for child_path, child in items]
+            return [self._entry(child_path, child) for child_path, child in items]
         unknown = [child_path for child_path, child in items if isinstance(child, _File) and child.size is None][:self.head_limit]
         if unknown:
             from concurrent.futures import ThreadPoolExecutor
 
+            ends = time.monotonic() + self.head_seconds
             with ThreadPoolExecutor(max_workers=min(self.head_threads, len(unknown))) as pool:
-                asked = dict(zip(unknown, pool.map(lambda p: self._entry(p, self._node(p), ask=True), unknown)))
+                asked = dict(zip(unknown, pool.map(lambda p: self._entry(p, self._node(p), ends=ends), unknown)))
         else:
             asked = {}
-        return [asked.get(child_path) or self._entry(child_path, child, ask=False) for child_path, child in items]
+        return [asked.get(child_path) or self._entry(child_path, child) for child_path, child in items]
 
     def stat(self, path: str) -> Entry:
-        return self._entry(path, self._node(path), ask=True)
+        return self._entry(path, self._node(path), ends=time.monotonic() + self.head_seconds)
 
     def _file(self, path: str) -> _File:
         node = self._node(path)

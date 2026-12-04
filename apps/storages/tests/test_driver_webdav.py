@@ -23,6 +23,7 @@ from wsgidav.wsgidav_app import WsgiDAVApp
 from apps.storages.drivers import driver_class, webdav
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, Entry, InvalidPath, NotADirectory, NotFound
 from apps.storages.drivers.webdav import WebDAVDriver, normalize_url, parse_multistatus, split_listing
+from apps.storages.tests import fake_http
 from apps.storages.tests.contract import DriverContract, on_this_disk
 
 USER, PASSWORD = "hfile", "s3cret-pw"
@@ -427,18 +428,21 @@ def _md5(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()
 
 
-def digest_for_writes(store: dict, challenged: list, base="/remote.php/dav/files/me/"):
+def digest_for_writes(store: dict, challenged: list, base="/remote.php/dav/files/me/", nonce: list | None = None):
     """A server that wants Digest for writes only (Apache's AuthType Digest in <LimitExcept GET PROPFIND>).
-    It reads each body first, as servers do: a request can't be sent again for nothing."""
-    realm, nonce = "dav", "n0nce-1"
+    It reads each body first, as servers do: a request can't be sent again for nothing. `nonce[0]` is its nonce: a
+    test that changes it makes the old one expire, and an answer to that one gets a new challenge with stale=true."""
+    realm = "dav"
+    nonce = nonce or ["n0nce-1"]
 
-    def answered(request):
+    def answered(request, current=True):
         header = request.headers.get("Authorization", "")
         if not header.startswith("Digest "):
             return False
         fields = dict(re.findall(r'(\w+)="?([^",]*)"?', header[7:]))
+        used = nonce[0] if current else fields.get("nonce")
         ha1, ha2 = _md5(f"{USER}:{realm}:{PASSWORD}"), _md5(f"{request.method}:{fields.get('uri')}")
-        expected = _md5(f"{ha1}:{nonce}:{fields.get('nc')}:{fields.get('cnonce')}:{fields.get('qop')}:{ha2}")
+        expected = _md5(f"{ha1}:{used}:{fields.get('nc')}:{fields.get('cnonce')}:{fields.get('qop')}:{ha2}")
         return fields.get("username") == USER and fields.get("response") == expected
 
     def handler(request):
@@ -453,7 +457,8 @@ def digest_for_writes(store: dict, challenged: list, base="/remote.php/dav/files
             return httpx.Response(404)
         if not answered(request):
             challenged.append(request.method)
-            return httpx.Response(401, headers={"WWW-Authenticate": f'Digest realm="{realm}", nonce="{nonce}", qop="auth", algorithm=MD5'})
+            stale = ", stale=true" if answered(request, current=False) else ""
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Digest realm="{realm}", nonce="{nonce[0]}", qop="auth", algorithm=MD5{stale}'})
         if request.method == "PUT":
             store[path] = body
         return httpx.Response(201)
@@ -529,6 +534,17 @@ class FakeServerTests(unittest.TestCase):
         unknown = b'<?xml version="1.0" encoding="x-no-such"?><D:multistatus xmlns:D="DAV:"/>'  # STOR-04: a 500
         for body in (evil, external, b"<not-closed", b"plain text", unknown):
             with self.subTest(body=body[:30]):
+                d = self.driver(lambda request, body=body: httpx.Response(207, content=body))
+                with self.assertRaises(BackendError):
+                    d.list("/")
+
+    def test_xml_in_a_multibyte_encoding(self):
+        """STOR-04: XML declaring a multi-byte encoding other than UTF-8 and UTF-16, which expat can't read, made it
+        raise ValueError: the listing was a 500, not an answer that can't be read."""
+        for encoding in ("GBK", "Shift_JIS", "Big5", "EUC-KR"):
+            body = (f'<?xml version="1.0" encoding="{encoding}"?><D:multistatus xmlns:D="DAV:"><D:response>'
+                    f'<D:href>/remote.php/dav/files/me/</D:href></D:response></D:multistatus>').encode("ascii")
+            with self.subTest(encoding=encoding):
                 d = self.driver(lambda request, body=body: httpx.Response(207, content=body))
                 with self.assertRaises(BackendError):
                     d.list("/")
@@ -715,6 +731,46 @@ class FakeServerTests(unittest.TestCase):
         d.write("/a.txt", _Unseekable(b"hello"), 5)
         self.assertEqual(store, {"/remote.php/dav/files/me/a.txt": b"hello"})
 
+    def test_an_upload_after_the_nonce_expired(self):
+        """STOR-08 too: once the server's nonce had expired (Apache's AuthDigestNonceLifetime, 300 s), the next upload
+        failed: the server read the data and asked again (stale=true), and the data, sent as it is read, couldn't go
+        a second time. It goes again now, once; data that can't be read again gets the honest message."""
+        store, challenged, nonce = {}, [], ["n0nce-1"]
+        d = self.wire_driver(digest_for_writes(store, challenged, nonce=nonce))
+        d.write("/a.txt", io.BytesIO(b"hello"), 5)  # Basic, then Digest
+        nonce[0] = "n0nce-2"
+        d.write("/b.txt", io.BytesIO(b"world"), 5)
+        base = "/remote.php/dav/files/me/"
+        self.assertEqual(store, {base + "a.txt": b"hello", base + "b.txt": b"world"})
+        self.assertEqual(challenged, ["PUT", "PUT"])
+        nonce[0] = "n0nce-3"
+        with self.assertRaises(BackendError) as caught:
+            d.write("/c.txt", _Unseekable(b"again"), 5)
+        self.assertIn("再上传一次", caught.exception.message)
+        d.write("/c.txt", _Unseekable(b"again"), 5)  # the new nonce is known
+        self.assertEqual(store[base + "c.txt"], b"again")
+        self.assertEqual(len(challenged), 3)
+
+    def test_an_upload_refused_once_more_isnt_sent_a_third_time(self):
+        """The data goes again once: a server that asks again after that (a wrong password) isn't sent it a third
+        time."""
+        sent = []
+
+        def handler(request):
+            body = b"".join(request.stream)
+            if request.method == "PROPFIND":
+                if request.url.path.endswith("/"):
+                    return httpx.Response(207, content=multistatus(response(request.url.path, folder=True)))
+                return httpx.Response(404)
+            sent.append(body)
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Digest realm="dav", nonce="n{len(sent)}", qop="auth"'})
+
+        d = self.wire_driver(handler)
+        d._auth._use_digest = True  # as after an earlier upload
+        with self.assertRaises(DriverError):
+            d.write("/a.txt", io.BytesIO(b"hello"), 5)
+        self.assertEqual(sent, [b"hello", b"hello"])
+
     def test_ntlm_only(self):
         """STOR-10: a server that only takes Windows logins isn't told as a wrong user name and password."""
         d = self.driver(lambda request: httpx.Response(401, headers=[("WWW-Authenticate", "NTLM"),
@@ -862,6 +918,22 @@ class FakeServerTests(unittest.TestCase):
         with mock.patch.object(webdav, "MAX_LISTING", page * 3 // 2), self.assertRaises(BackendError):
             self.driver(handler).list("/")  # the limit is for all the pages together
         self.assertEqual(len(seen), 2)
+
+    def test_pages_of_a_listing_share_its_time(self):
+        """A listing has CALL_SECONDS in all, every page and redirect of it: a server whose pages each come quickly,
+        but never end, held it for MAX_PAGES of them."""
+        folder = "/remote.php/dav/files/me/"
+        seen = []
+        paged = self.paged([f"f{i}" for i in range(749 * 1000)], folder, lambda page: f"{folder}?page={page}", seen)
+
+        def handler(request):
+            time.sleep(0.05)
+            return paged(request)
+
+        with mock.patch.object(webdav, "CALL_SECONDS", 0.5), self.assertRaises(BackendError) as caught:
+            self.driver(handler).list("/")
+        self.assertLess(len(seen), 20)
+        self.assertIn("没有及时回答", caught.exception.message)
 
     # -- redirects
 
@@ -1027,6 +1099,41 @@ class FakeServerTests(unittest.TestCase):
                            *(response("/remote.php/dav/files/me/" + name, size=1) for name in names))
         d = self.driver(lambda request: httpx.Response(207, content=body))
         self.assertEqual(sorted(e.name for e in d.list("/")), sorted(names))
+
+
+class _DrippingListing(fake_http.Handler):
+    """A PROPFIND's answer of 1000 bytes, one every 50 ms: never a read that waits long, and 50 s in all."""
+
+    def do_PROPFIND(self):
+        self.body()
+        self.send_response(207)
+        self.send_header("Content-Type", "application/xml; charset=utf-8")
+        self.send_header("Content-Length", "1000")
+        self.end_headers()
+        for _ in range(1000):
+            try:
+                self.wfile.write(b" ")
+                self.wfile.flush()
+            except OSError:
+                return
+            time.sleep(0.05)
+
+
+class CallTimeTests(unittest.TestCase):
+    def test_a_listing_has_its_time_in_all(self):
+        """K06 (STOR-07's kind): each read and write had 60 s, and a PROPFIND nothing more: a server answering slowly
+        but steadily held a listing, a stat and the admin's 测试连接 as long as it liked. It has CALL_SECONDS in all;
+        downloads and uploads still take as long as their bytes do."""
+        server = fake_http.Server(_DrippingListing, None)
+        self.addCleanup(server.stop)
+        d = WebDAVDriver({"url": server.url + "/dav/", "username": USER, "password": PASSWORD})
+        self.addCleanup(d.close)
+        with mock.patch.object(webdav, "CALL_SECONDS", 0.5):
+            started = time.monotonic()
+            with self.assertRaises(BackendError) as caught:
+                d.list("/")
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("没有及时回答", caught.exception.message)
 
 
 class URLTests(unittest.TestCase):

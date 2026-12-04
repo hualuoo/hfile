@@ -79,6 +79,14 @@ class ListOnlyHandler(FTPHandler):
     proto_cmds = {k: v for k, v in FTPHandler.proto_cmds.items() if k not in ("MLSD", "MLST")}
 
 
+class NoSizeHandler(ListOnlyHandler):
+    """vsftpd with SIZE left out of cmds_allowed: no MLSD or MLST, and SIZE refused for every file (FEAT still
+    lists it)."""
+
+    def ftp_SIZE(self, path):
+        self.respond("550 Permission denied.")
+
+
 class NoReplaceRenameHandler(FTPHandler):
     """Like IIS and FileZilla Server: RNTO onto an existing file is refused."""
 
@@ -100,6 +108,19 @@ class UnreadableLineFS(AbstractedFS):
 
 class UnreadableLineHandler(ListOnlyHandler):
     abstracted_fs = UnreadableLineFS
+
+
+class SlowListingFS(AbstractedFS):
+    """LIST sends a line every 50 ms: no read waits long, and its 5000 lines take minutes."""
+
+    def format_list(self, basedir, listing, ignore_err=True):
+        for number in range(5000):
+            time.sleep(0.05)
+            yield f"-rw-r--r--   1 owner    group           1 Nov 17 12:00 f{number}.txt\r\n".encode()
+
+
+class SlowListingHandler(ListOnlyHandler):
+    abstracted_fs = SlowListingFS
 
 
 class NoRestHandler(FTPHandler):
@@ -348,6 +369,15 @@ class FTPListOnlyContractTests(ServerMixin, DriverContract, unittest.TestCase):
         self.assertNotIn("MLST", self.d._features)
 
 
+class FTPNoSizeContractTests(ServerMixin, DriverContract, unittest.TestCase):
+    """A server without MLST that refuses SIZE: files are found in their folders' listings (NoSizeTests)."""
+
+    handler = NoSizeHandler
+
+    def make_driver(self):
+        return FTPDriver(self.config())
+
+
 class FTPGBKContractTests(ServerMixin, DriverContract, unittest.TestCase):
     server_encoding = "gbk"
     driver_config = {"encoding": "gbk"}
@@ -424,6 +454,47 @@ class NoReplaceRenameTests(ServerMixin, unittest.TestCase):
             d.write("/f.txt", Broken(), 100000)
         self.assertEqual(d.open("/f.txt").read(), b"second")
         self.assertEqual(os.listdir(self.on_server(d)), ["f.txt"])
+
+
+class NoSizeTests(ServerMixin, unittest.TestCase):
+    handler = NoSizeHandler
+
+    def test_files_are_found_in_their_folders_listing(self):
+        """On a server without MLST that refuses SIZE (vsftpd with SIZE left out of cmds_allowed), an existing file
+        looked missing: stat() said NotFound, and an upload over it was taken for a new file: written in place, and
+        deleted when it failed, the old file with it. The folder's listing tells now: the upload goes through a
+        temporary file, and a failed one leaves the old file as it was."""
+        d = self.driver()
+        d.write("/f.txt", io.BytesIO(b"first"), 5)
+        entry = d.stat("/f.txt")
+        self.assertEqual((entry.is_dir, entry.size), (False, 5))
+        with self.assertRaises(ConnectionResetError):
+            d.write("/f.txt", Broken(), 100000)
+        self.assertEqual(d.open("/f.txt").read(), b"first")
+        d.write("/f.txt", io.BytesIO(b"second"), 6)
+        self.assertEqual(d.open("/f.txt").read(), b"second")
+        self.assertEqual(os.listdir(self.on_server(d)), ["f.txt"])
+        with self.assertRaises(NotFound):
+            d.stat("/missing.txt")
+        with self.assertRaises(NotFound):
+            d.stat("/nowhere/missing.txt")
+
+
+class SlowListingTests(ServerMixin, unittest.TestCase):
+    handler = SlowListingHandler
+
+    def test_a_listing_has_its_time_in_all(self):
+        """K06 (STOR-07's kind): each read had 30 s, and a listing nothing more: a server sending it slowly but
+        steadily held it, and the admin's 测试连接, as long as it liked. A listing and a stat have CALL_SECONDS in
+        all; the connection cut off then isn't used again."""
+        d = self.driver()
+        with mock.patch.object(ftp, "CALL_SECONDS", 0.5):
+            started = time.monotonic()
+            with self.assertRaises(BackendError) as caught:
+                d.list("/")
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("秒内没有回答完", caught.exception.message)
+        self.assertEqual(d.stat("/").is_dir, True)  # on a new connection
 
 
 class NoRenameRightTests(ServerMixin, unittest.TestCase):

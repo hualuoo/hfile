@@ -16,14 +16,15 @@ Paths
     are asked about with HEAD, without compression (a compressed answer's length isn't the file's: no size
     then), `head_threads` at a time, at most `head_limit` of them a listing (the others show no size until
     looked at by themselves). What HEAD says is kept `head_ttl` seconds; a HEAD that fails leaves the size
-    unknown. Listings are cached for `cache_ttl` seconds.
+    unknown, and so does one not done by the end of the listing's `page_seconds` (a file's own HEAD has
+    `page_seconds` too). Listings are cached for `cache_ttl` seconds.
 
 Requests
     The client is guarded (http.client(guard=True)): when `url` is on the Internet, neither it nor a redirect
     may lead into the site's own network (http.py's docstring); a server there (`url` on the LAN) redirects
     where it likes. A listing page is asked for without compression, so that MAX_PAGE bounds what the server
-    sends, and read in `page_seconds` at most. An answer that is an error is read to its end when it is short (http.drain()), so
-    that its connection can be used again; a longer one is cut off.
+    sends, and read in `page_seconds` at most, redirects included. An answer that is an error is read to its
+    end when it is short (http.drain()), so that its connection can be used again; a longer one is cut off.
 
 Downloads
     The file's URL, with the Range: download_url() is that URL (looked up in the cached listing, without a
@@ -33,7 +34,6 @@ Downloads
 
 from __future__ import annotations
 
-import codecs
 import datetime
 import email.utils
 import html.parser
@@ -65,6 +65,7 @@ from .base import (
 
 SERVICE = gettext_lazy("the web server")
 MAX_PAGE = 16 * 1024 * 1024  # bytes of a listing page read at most
+_ENDS = "hfile.ends"  # a request's extension: when its answer must have come, redirects included (_in_time)
 _DATES = [  # (regular expression, strptime format) of the times listings show
     (r"\d{1,2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}(?::\d{2})?", ("%d-%b-%Y %H:%M", "%d-%b-%Y %H:%M:%S")),
     (r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?", ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S")),
@@ -86,12 +87,30 @@ def _time(text: str) -> datetime.datetime | None:
     return None
 
 
+def _digits(text: str) -> int | None:
+    """A size written in digits; None for anything else, and for more digits than a size has (19: 2**63 has 19), which
+    may be more than Python's int() takes (4300, a ValueError)."""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 19 else None
+
+
 def _size(text: str) -> int | None:
     """The size in bytes in the text after a link: the column right after its time, when that is a plain number
     (not "1.2M", "-"); None without a time. A description column further on isn't read."""
     found = _DATE.search(text)
     following = text[found.end():].split(None, 1) if found else []
-    return int(following[0]) if following and following[0].isascii() and following[0].isdigit() else None
+    return _digits(following[0]) if following else None
+
+
+def _http_date(value: str | None) -> datetime.datetime | None:
+    """The time of a Last-Modified header; None when it can't be read (an offset of many digits is an OverflowError
+    in email.utils). One without a zone ("-0000": RFC 2822's unknown zone) is UTC, not this machine's local time."""
+    if not value:
+        return None
+    try:
+        moment = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)
 
 
 def _userinfo(url: str) -> bool:
@@ -105,7 +124,20 @@ def _userinfo(url: str) -> bool:
 def _too_slow(seconds: float) -> BackendError:
     return BackendError(ngettext("The storage didn't finish answering in %(seconds)s second. Please try again later.",
                                  "The storage didn't finish answering in %(seconds)s seconds. Please try again later.",
-                                 seconds) % {"seconds": format(seconds, "g")})
+                                 int(seconds)) % {"seconds": format(seconds, "g")})
+
+
+def _in_time(request: httpx.Request) -> None:
+    """A request hook: a request with the extension _ENDS (a time.monotonic()), and each redirect it follows, waits
+    for the server only until then, and one that would start later isn't sent. httpx's timeouts are for each read,
+    the same for every redirect."""
+    ends = request.extensions.get(_ENDS)
+    if ends is None:
+        return
+    left = ends - time.monotonic()
+    if left <= 0:
+        raise httpx.ConnectTimeout("No time left for the request.", request=request)
+    request.extensions["timeout"] = httpx.Timeout(min(http.TIMEOUT, left), connect=min(http.CONNECT_TIMEOUT, left)).as_dict()
 
 
 class _Links(html.parser.HTMLParser):
@@ -139,8 +171,8 @@ class _Links(html.parser.HTMLParser):
             exact = values.get("data-size")  # Caddy's size cell
             if exact is None and "s" in (values.get("class") or "").split():
                 exact = values.get("data-value")  # lighttpd's
-            if exact is not None and exact.isascii() and exact.isdigit():
-                self._current[2] = int(exact)
+            if exact is not None and (size := _digits(exact)) is not None:
+                self._current[2] = size
 
     def handle_endtag(self, tag):
         if tag == "a":
@@ -201,7 +233,7 @@ class AutoIndexDriver(StorageDriver):
         auth = httpx.BasicAuth(username, str(self.config.get("password") or "")) if username else None
         # A user name and password in the address (saved past the form's check) log in too: never give them out.
         self._private = auth is not None or _userinfo(url)
-        self._http = http.client(auth=auth, guard=True)
+        self._http = http.client(auth=auth, guard=True, event_hooks={"request": [_in_time]})
         self._ignore = {line.strip() for line in str(self.config.get("ignore") or "").splitlines() if line.strip()}
         self._listings = TTLCache(256, self.cache_ttl)
         self._heads = TTLCache(4096, self.head_ttl)  # (path, its time in the listing) -> the Entry HEAD gave
@@ -251,7 +283,7 @@ class AutoIndexDriver(StorageDriver):
         try:
             with self._http.stream("GET", self._url(path, folder=True), follow_redirects=True,
                                    headers={"Accept": "text/html, application/json", "Accept-Encoding": "identity"},
-                                   extensions=http.configured(self._root)) as response:
+                                   extensions={**http.configured(self._root), _ENDS: ends}) as response:
                 if response.status_code != 200:
                     http.drain(response)
                     raise self._failure(response)
@@ -269,18 +301,24 @@ class AutoIndexDriver(StorageDriver):
             if time.monotonic() >= ends:
                 raise _too_slow(self.page_seconds) from None
             raise transport_error(error, SERVICE) from None
-        try:
-            codecs.lookup(charset)
-        except LookupError:  # a name Python doesn't know ("utf8mb4")
-            charset = "utf-8"
         page = b"".join(pieces)
-        entries = self._parse_json(path, page) if "json" in kind else self._parse_html(path, page.decode(charset, errors="replace"))
-        self._fill_sizes(entries)
+        if "json" in kind:
+            entries = self._parse_json(path, page)
+        else:
+            try:
+                text = page.decode(charset, errors="replace")
+            # A name Python doesn't know ("utf8mb4"), one that isn't a text encoding ("base64", "zlib"), or one that
+            # won't decode with errors replaced ("undefined", "idna"): the page is read as UTF-8.
+            except (LookupError, UnicodeError):
+                text = page.decode("utf-8", errors="replace")
+            entries = self._parse_html(path, text)
+        self._fill_sizes(entries, ends)
         self._listings.put(path, entries)
         return entries
 
-    def _fill_sizes(self, entries: dict[str, Entry]) -> None:
-        """The sizes the listing didn't give: those HEAD gave before, and by HEAD (see the module's docstring)."""
+    def _fill_sizes(self, entries: dict[str, Entry], ends: float) -> None:
+        """The sizes the listing didn't give: those HEAD gave before, and by HEAD (see the module's docstring), by
+        `ends`, the listing's: the ones it doesn't tell by then stay unknown."""
         asking = []
         for entry in [entry for entry in entries.values() if not entry.is_dir and entry.size is None]:
             known = self._heads.get((entry.path, entry.modified))
@@ -291,7 +329,7 @@ class AutoIndexDriver(StorageDriver):
         if not asking:
             return
         with ThreadPoolExecutor(max_workers=min(self.head_threads, len(asking))) as pool:
-            for entry in pool.map(self._head, asking):
+            for entry in pool.map(lambda entry: self._head(entry, ends), asking):
                 entries[entry.name] = entry
 
     def _parse_json(self, path: str, page: bytes) -> dict[str, Entry]:
@@ -345,28 +383,23 @@ class AutoIndexDriver(StorageDriver):
                                   modified=_time(after))
         return entries
 
-    def _head(self, entry: Entry) -> Entry:
-        """`entry` with the size and time the server says for the file (HEAD), kept head_ttl seconds; `entry` as it
-        is when HEAD fails."""
+    def _head(self, entry: Entry, ends: float) -> Entry:
+        """`entry` with the size and time the server says for the file (HEAD) by `ends`, kept head_ttl seconds;
+        `entry` as it is when HEAD fails or there is no time left."""
         key = (entry.path, entry.modified)
         known = self._heads.get(key)
         if known is not None:
             return known
         try:
             response = self._http.head(self._url(entry.path, folder=False), headers={"Accept-Encoding": "identity"},
-                                       follow_redirects=True, extensions=http.configured(self._root))
+                                       follow_redirects=True, extensions={**http.configured(self._root), _ENDS: ends})
         except (httpx.HTTPError, http.InsideNetwork):
             return entry
         if response.status_code != 200:
             return entry
         encoding = response.headers.get("content-encoding", "").strip().lower()
         size = as_int(response.headers.get("content-length")) if encoding in ("", "identity") else None  # else the .gz's
-        modified = entry.modified
-        if response.headers.get("last-modified"):
-            try:
-                modified = email.utils.parsedate_to_datetime(response.headers["last-modified"])
-            except (TypeError, ValueError):
-                pass
+        modified = _http_date(response.headers.get("last-modified")) or entry.modified
         found = Entry(name=entry.name, path=entry.path, is_dir=False, size=size, modified=modified)
         self._heads.put(key, found)
         return found
@@ -380,7 +413,7 @@ class AutoIndexDriver(StorageDriver):
         if entry is None:
             raise NotFound()
         if not entry.is_dir and entry.size is None:
-            entry = self._head(entry)
+            entry = self._head(entry, time.monotonic() + self.page_seconds)
         return entry
 
     # -- files
