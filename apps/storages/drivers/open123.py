@@ -10,9 +10,10 @@ https://www.123pan.com/developer.
 Paths
     IdDriver (apps/storages/drivers/_ids.py): the account's root is folder id 0, and a path is found by listing
     each folder from there. Listings are /api/v2/file/list, `page_size` (at most 100) a call while lastFileId
-    isn't -1; they include what is in the recycle bin (trashed 1), which is left out. Their times have no zone:
-    they are China's (UTC+8; the old list API says +0800 CST). An id 123 doesn't know (5066) is looked up again
-    from its parent.
+    isn't -1, at most `max_pages` calls (a lastFileId given before, or a page of nothing new, is an error:
+    _cloud.Pages); they include what is in the recycle bin (trashed 1), which is left out. Their times have no
+    zone: they are China's (UTC+8; the old list API says +0800 CST). An id 123 doesn't know (5066) is looked up
+    again from its parent.
 
 Login
     The admin's own developer credentials: once a developer package (开发者权益包) is bought, 123 sends the
@@ -31,8 +32,10 @@ Requests
     Each API is paced at about two thirds of the QPS 123 documents for it (`rates`: 开发须知's table, and the mount
     apps' per-account one where it is lower; 2 a second for the APIs neither lists), and a call waits its turn for
     at most `queue_wait` seconds (then BackendError, so that a burst doesn't hold all of the site's threads). A
-    throttled call (code 429, or HTTP 429) is tried again after 1, 2, 4... seconds, or what Retry-After says, for
-    at most `throttle_wait` seconds.
+    throttled call (code 429, or HTTP 429) is tried again after 1, 2, 4... seconds, or what Retry-After says when
+    that is longer (the gateway's says 0), for at most `throttle_wait` seconds. A call has http.CALL_SECONDS in all,
+    its tries included, and its answer is read up to http.ANSWER_BYTES (http.fetch()); a slice has no deadline, as
+    it takes as long as its bytes do, nor has a copy, which 123 may work on for long before it answers.
 
 Changes
     mkdir: /upload/v1/file/mkdir (123 refuses a taken name). rename: PUT /api/v1/file/name. move:
@@ -87,9 +90,12 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     RateLimiter,
     TTLCache,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     range_header,
@@ -328,7 +334,7 @@ class Open123Driver(IdDriver):
     # Endpoints and tuning; tests point them at a fake.
     api_root: ClassVar[str] = "https://open-api.123pan.com"
     page_size: ClassVar[int] = 100  # entries per listing call (123's maximum)
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: 100,000 entries
     # Calls a second per API: about two thirds of the QPS 123 documents (开发须知; in brackets the mount apps'
     # per-account table, where it is lower), 2 for the APIs neither lists. Slices aren't paced.
     rates: ClassVar[Mapping[str, float]] = {
@@ -376,6 +382,9 @@ class Open123Driver(IdDriver):
         client_id = config.get("client_id")
         if not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", client_id.strip()):
             errors["client_id"] = gettext("The client ID should be the letters and digits 123 Cloud Drive sent.")
+        # The access token goes in a header (one typed in, or "<client ID>:<token>" as HFile saves it).
+        if (message := check_header(str(config.get("access_token") or "").strip(), gettext("Access token"))):
+            errors["access_token"] = message
         expires = config.get("token_expires_at")
         if expires is not None and (type(expires) is not int or expires < 0):
             errors["token_expires_at"] = gettext("The access token expiry should be an integer of at least 0 (Unix seconds).")
@@ -434,6 +443,7 @@ class Open123Driver(IdDriver):
     def _request_token(self, client_id: str, secret: str) -> tuple[str, int]:
         """A new access token, and when it expires (Unix seconds; 0: not known)."""
         code, answer = self._exchange("POST", self.api_root + TOKEN, pace=TOKEN, token=None,
+                                      ends=time.monotonic() + http.CALL_SECONDS,
                                       json={"clientID": client_id, "clientSecret": secret})
         if code:
             message = short(answer.get("message") or "")
@@ -446,8 +456,8 @@ class Open123Driver(IdDriver):
                                     "that the account's developer package hasn't expired.")
                             % {"service": SERVICE, "detail": _detail(code, message)})
         data = _data(answer)
-        token = data.get("accessToken")
-        if not isinstance(token, str) or not token.strip() or not token.strip().isprintable():
+        token = data.get("accessToken")  # it goes in a header: printable ASCII only
+        if not isinstance(token, str) or not token.strip() or not token.strip().isprintable() or not token.isascii():
             raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.")
                                % {"service": SERVICE})
         expires = _time(data.get("expiredAt"))
@@ -455,12 +465,13 @@ class Open123Driver(IdDriver):
 
     # -- requests
 
-    def _exchange(self, method: str, url: str, *, pace: str | None, token: str | None,
+    def _exchange(self, method: str, url: str, *, pace: str | None, token: str | None, ends: float | None,
                   params: Mapping[str, Any] | None = None, json: Any = None,
                   body: Callable[[], Iterator[bytes]] | None = None,
                   headers: Mapping[str, str] | None = None) -> tuple[int, dict[str, Any]]:
         """One request, tried again while 123 says it's throttling (429) for at most throttle_wait seconds: the code
-        and the answer. `pace`: the API whose limiter it waits for; `body` makes the request body afresh each try."""
+        and the answer. `pace`: the API whose limiter it waits for; `body` makes the request body afresh each try;
+        `ends`: http.fetch()'s deadline of all the tries."""
         deadline = time.monotonic() + self.throttle_wait
         delay = self.throttle_delay
         while True:
@@ -472,38 +483,46 @@ class Open123Driver(IdDriver):
                 all_headers["Authorization"] = f"Bearer {token}"
             all_headers.update(headers or {})
             try:
-                response = self._http.request(method, url, params=params, json=json,
-                                              content=body() if body is not None else None, headers=all_headers)
+                request = self._http.build_request(method, url, params=params, json=json,
+                                                   content=body() if body is not None else None, headers=all_headers)
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             code, answer = _answer(response)
             if code != 429:
                 return code, answer
             wait = retry_after(response, default=delay, longest=deadline - time.monotonic())
-            if wait is None:
+            # Never less than the doubling delay: the gateway says "Retry-After: 0", which had the call (an upload's
+            # slice too, which isn't paced) sent again at once, over and over.
+            wait = max(wait, delay) if wait is not None else None
+            if wait is None or time.monotonic() + wait > deadline:
                 return code, answer
             self.log.debug("%s is throttled; trying again in %.1f s", pace or "an upload", wait)
             time.sleep(wait)
             delay *= 2
 
-    def _request(self, method: str, url: str, *, pace: str | None, accept: tuple[int, ...] = (),
+    def _request(self, method: str, url: str, *, pace: str | None, accept: tuple[int, ...] = (), slow: bool = False,
                  **kwargs: Any) -> dict[str, Any]:
         """A call with the access token: its answer (code 0, or one of `accept`), else DriverError. When 123 refuses
         the token (401), another one is got and the call made once more; not when it says the account is logged in in
-        too many places (its FAQ: log out elsewhere), which another token, one more login, would make worse."""
+        too many places (its FAQ: log out elsewhere), which another token, one more login, would make worse. The call
+        has http.CALL_SECONDS in all, that try included; an upload's slice (`body`) has no deadline, as it takes as
+        long as its bytes do, nor has a call 123 may work on for long (`slow`)."""
+        ends = None if slow or kwargs.get("body") is not None else time.monotonic() + http.CALL_SECONDS
         token = self._access_token()
-        code, answer = self._exchange(method, url, pace=pace, token=token, **kwargs)
+        code, answer = self._exchange(method, url, pace=pace, token=token, ends=ends, **kwargs)
         if code == 401 and not _too_many_logins(short(answer.get("message") or "")):
             self.log.info("the access token was refused; getting another")
             self._renew_after_refusal(token)
-            code, answer = self._exchange(method, url, pace=pace, token=self._access_token(), **kwargs)
+            code, answer = self._exchange(method, url, pace=pace, token=self._access_token(), ends=ends, **kwargs)
         if code == 0 or code in accept:
             return answer
         self.log.debug("%s %s: code %s (x-traceID %s)", method, pace or "an upload", code, answer.get("x-traceID"))
         raise _error(code, answer)
 
-    def _call(self, method: str, api: str, *, accept: tuple[int, ...] = (), **kwargs: Any) -> dict[str, Any]:
-        return self._request(method, self.api_root + api, pace=api, accept=accept, **kwargs)
+    def _call(self, method: str, api: str, *, accept: tuple[int, ...] = (), slow: bool = False,
+              **kwargs: Any) -> dict[str, Any]:
+        return self._request(method, self.api_root + api, pace=api, accept=accept, slow=slow, **kwargs)
 
     # -- downloads and uploads
 
@@ -528,8 +547,9 @@ class Open123Driver(IdDriver):
             return self._uploaded(as_int(data.get("fileID")), name, source.size)
         preupload_id, slice_size = data.get("preuploadID"), as_int(data.get("sliceSize"))
         secure = self.api_root.startswith("https://")
-        servers = [server for server in (_upload_server(value, secure=secure) for value in data.get("servers") or ())
-                   if server is not None]
+        given = data.get("servers")
+        servers = [server for server in (_upload_server(value, secure=secure)
+                                         for value in (given if isinstance(given, list) else ())) if server is not None]
         if not isinstance(preupload_id, str) or not preupload_id or not preupload_id.isprintable():
             raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.")
                                % {"service": SERVICE})
@@ -590,7 +610,8 @@ class Open123Driver(IdDriver):
         """Everything in the folder with id `folder_id` (all pages), but what is in the recycle bin."""
         nodes: list[Node] = []
         query: dict[str, Any] = {"parentFileId": folder_id, "limit": self.page_size}
-        for _ in range(self.max_pages):
+        pages = Pages(SERVICE, self.max_pages)
+        while True:
             try:
                 data = _data(self._call("GET", LIST, params=query))
             except NotFound:
@@ -605,8 +626,9 @@ class Open123Driver(IdDriver):
             last = as_int(data.get("lastFileId"))
             if last is None or last == -1:
                 return nodes
+            # The next page, unless 123 would go round without end: a lastFileId it gave before, a page of nothing new.
+            pages.next_page(last, [item.get("fileId") for item in items if isinstance(item, dict)])
             query["lastFileId"] = last
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
 
     def _create_node(self, parent_id: str, name: str) -> Node:
         folder_id = as_int(_data(self._call("POST", MKDIR, json={"name": name, "parentID": int(parent_id)})).get("dirID"))
@@ -625,7 +647,8 @@ class Open123Driver(IdDriver):
         self._call("POST", MOVE, json={"fileIDs": [int(node.id)], "toParentFileID": int(target_id)})
 
     def _copy_file(self, node: Node, target_id: str) -> Node | None:
-        answer = self._call("POST", COPY, json={"fileId": int(node.id), "targetDirId": int(target_id)})
+        # No deadline: 123 copies the file before it answers.
+        answer = self._call("POST", COPY, json={"fileId": int(node.id), "targetDirId": int(target_id)}, slow=True)
         copy_id = as_int(_data(answer).get("targetFileId"))
         return Node(id=str(copy_id), name=node.name, is_dir=False, size=node.size, modified=now()) if copy_id else None
 

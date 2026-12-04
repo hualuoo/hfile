@@ -12,8 +12,9 @@ import threading
 import time
 import unittest
 import uuid
+from unittest import mock
 
-from apps.storages.drivers import open123
+from apps.storages.drivers import http, open123
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -23,10 +24,12 @@ from apps.storages.drivers.base import (
     NotFound,
 )
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_open123 import CLIENT_ID, CLIENT_SECRET, NAME_TAKEN, Fail, Fake123
 
 LIST, CREATE, COMPLETE, SLICE = open123.LIST, open123.CREATE, open123.COMPLETE, open123.SLICE
 TOKEN = open123.TOKEN
+JSON = {"Content-Type": "application/json"}
 
 
 def driver_class(fake: Fake123, **attrs):
@@ -550,6 +553,152 @@ class Open123Tests(FakeMixin, unittest.TestCase):
         self.addCleanup(unreachable.close)
         with self.assertRaises(BackendError):
             unreachable.list("/")
+
+    def test_a_zero_retry_after_is_backed_off(self):
+        """HTTP 429 with Retry-After: 0 (what 123's gateway gives) is waited out like code 429, after 1, 2, 4...
+        seconds (throttle_delay, doubling) at least: the call was sent again at once, over and over for throttle_wait
+        seconds, and an upload's slice (which isn't paced) with it."""
+        driver = self.new_driver()
+        left = [3]
+
+        def answer(request):
+            if request.path == LIST and left[0] > 0:
+                left[0] -= 1
+                return Response(429, b'{"message":"API rate limit exceeded"}', {**JSON, "Retry-After": "0"})
+            return None
+
+        waits = []
+        with self.fake.server.intercepting(answer), mock.patch.object(open123.time, "sleep", side_effect=waits.append):
+            self.assertEqual(driver.list("/"), [])
+        self.assertEqual(waits, [0.01, 0.02, 0.04])
+
+    # -- answers that aren't what 123's should be
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        driver = self.new_driver()
+        tokenless = self.Driver({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+        self.addCleanup(tokenless.close)
+
+        def slowly():
+            yield b'{"code": 0, "data": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in (LIST, TOKEN) else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in (("list", lambda: driver.list("/")), ("token", lambda: tokenless.list("/"))):
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        driver = self.new_driver()
+        body = LongBody(b'{"code": 0, "message": "ok", "data": {"lastFileId": -1, "fileList": []}}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == LIST else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """A slice takes as long as its bytes do, and a copy as long as 123 works on it: these calls have no deadline
+        (http.fetch()'s ends None); the others http.CALL_SECONDS."""
+        driver = self.new_driver()
+        data = os.urandom(3000)
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            driver.write("/a.bin", io.BytesIO(data), len(data))
+            driver.mkdir("/to")
+            driver.copy("/a.bin", "/to")
+        untimed = {call.args[1].url.path for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None}
+        timed = {call.args[1].url.path for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual(untimed, {SLICE, open123.COPY})
+        self.assertLessEqual({LIST, CREATE, COMPLETE, open123.MKDIR}, timed)
+        self.assertEqual(read(driver, "/to/a.bin"), data)
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the data of the nth page of a listing, each asked for with the
+        lastFileId put in `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path != LIST:
+                return None
+            asked.append(request.arg("lastFileId"))
+            data = page(len(asked)) if len(asked) < 50 else {"lastFileId": -1, "fileList": []}
+            return json_response({"code": 0, "message": "ok", "data": data})
+        return answer
+
+    @staticmethod
+    def item(file_id):
+        return {"fileId": file_id, "filename": f"f{file_id}.txt", "type": 0, "size": 1, "trashed": 0}
+
+    def test_pages_that_go_round(self):
+        """A lastFileId given before, or a page of nothing new (123 ignoring lastFileId), ends a listing with an
+        error: it was asked for again max_pages (10,000) times."""
+        driver = self.new_driver()
+        for case, page in (("the same lastFileId", lambda n: {"lastFileId": 42, "fileList": [self.item(n)]}),
+                           ("the same page", lambda n: {"lastFileId": 100 + n, "fileList": [self.item(1), self.item(2)]})):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    driver.list("/")
+                self.assertEqual(len(asked), 2)
+
+    def test_at_most_max_pages(self):
+        driver = self.new_driver(driver_class=driver_class(self.fake, max_pages=3))
+        asked = []
+        endless = self.pages(lambda n: {"lastFileId": 100 + n, "fileList": [self.item(n)]}, asked)  # new ones
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertEqual(asked, [None, "101", "102"])
+
+    def test_numbers_of_too_many_digits(self):
+        """int() refuses more than 4300 digits (ValueError, a 500 at the site): a size of more digits than a 64-bit
+        number has isn't known, a fileId or code of so many isn't one."""
+        driver = self.new_driver()
+        page = {"lastFileId": -1, "fileList": [{**self.item(1), "size": "1" * 5000}, self.item("2" * 5000)]}
+        listing = lambda request: json_response({"code": 0, "message": "ok", "data": page}) if request.path == LIST else None
+        with self.fake.server.intercepting(listing):
+            self.assertEqual([(entry.name, entry.size) for entry in driver.list("/")], [("f1.txt", None)])
+        refused = lambda request: json_response({"code": "9" * 5000, "message": "x"}) if request.path == LIST else None
+        with self.fake.server.intercepting(refused), self.assertRaises(BackendError):
+            driver.list("/")
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood."""
+        driver = self.new_driver()
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if request.path == LIST else None
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            driver.list("/")
+
+    def test_upload_servers_of_the_wrong_type(self):
+        """create's "servers" that isn't a list: a number or true was iterated (TypeError, a 500 at the site); now
+        it is an answer that can't be understood, as a string already was (taken for a list of letters)."""
+        driver = self.new_driver()
+        for servers in (1, True, "https://openapi-upload.123242.com", None):
+            data = {"fileID": 0, "reuse": False, "preuploadID": "p1", "sliceSize": 1024, "servers": servers}
+            answer = lambda request, data=data: (json_response({"code": 0, "message": "ok", "data": data})
+                                                 if request.path == CREATE else None)
+            with self.subTest(servers=servers), self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+                driver.write("/s.bin", io.BytesIO(b"x" * 3000), 3000)
+
+    def test_a_token_that_cant_be_sent(self):
+        """The access token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter, or
+        given so by 123, made every call fail (UnicodeEncodeError, a 500 at the site)."""
+        errors = open123.Open123Driver.validate_config({"client_id": CLIENT_ID, "access_token": "令牌ｔｏｋｅｎ"})
+        self.assertEqual(list(errors), ["access_token"])
+        driver = self.Driver({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+        self.addCleanup(driver.close)
+        given = lambda request: (json_response({"code": 0, "message": "ok", "data": {
+            "accessToken": "令牌", "expiredAt": "2099-01-01T00:00:00+08:00"}}) if request.path == TOKEN else None)
+        with self.fake.server.intercepting(given), self.assertRaises(BackendError):
+            driver.list("/")
 
     # -- the form
 

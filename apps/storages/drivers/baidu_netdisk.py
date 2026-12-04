@@ -20,11 +20,12 @@ Paths
     app's folder only exists once something is made in it: check() makes it, and the folders in it down to
     base_path, when they're missing.
 
-    A file is found in the listing of its folder (one list call per 1000 entries), cached for `listing_ttl`
-    seconds; list() itself always asks Baidu, and our own changes drop the cached listings they touch (a listing
-    fetched while a change of ours was under way isn't cached). Before putting something under a name (upload,
-    mkdir, rename, move, copy), the target folder's listing is trusted only when Baidu gave it at most `guard_ttl`
-    seconds ago. Missing folders above an upload or a new folder are made one by one.
+    A file is found in the listing of its folder (one list call per 1000 entries, at most `max_pages`; a page of
+    nothing new is an error: _cloud.Pages), cached for `listing_ttl` seconds; list() itself always asks Baidu, and
+    our own changes drop the cached listings they touch (a listing fetched while a change of ours was under way
+    isn't cached). Before putting something under a name (upload, mkdir, rename, move, copy), the target folder's
+    listing is trusted only when Baidu gave it at most `guard_ttl` seconds ago. Missing folders above an upload or
+    a new folder are made one by one.
 
 Login
     Access tokens last 30 days. The saved one is used until 5 minutes before token_expires_at, or until Baidu
@@ -50,7 +51,9 @@ Requests
     doesn't publish its limits and limits "abnormal" use), at most `queue_wait` seconds, else BackendError; the
     slices of an upload and the downloads themselves aren't paced. Errors are Baidu's errno (xpan) or error_code
     (PCS, OpenAPI), mapped to the errors of base.py; a rate limit (20012, 31034, error_code 4, 17, 18, 19) is
-    BackendError at once, never retried.
+    BackendError at once, never retried. A call has http.CALL_SECONDS in all, and its answer is read up to
+    http.ANSWER_BYTES (http.fetch()); the slices of an upload, create (which makes the file of them) and copies have
+    no deadline: they take as long as their bytes do, or as Baidu works on them.
 
 Changes
     list (start/limit, 1000 a page), create isdir=1 (mkdir; rtype 0, a taken name fails), filemanager (copy, move,
@@ -115,6 +118,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     RateLimiter,
     TTLCache,
     as_int,
@@ -265,21 +270,9 @@ def _file_answer(response: httpx.Response, size: int | None) -> bool:
 
 
 def _error_body(response: httpx.Response) -> dict[str, Any]:
-    """The JSON object of a refused download (at most 64 KiB of it is read); {} when it has none. Closes the response."""
-    data = b""
-    try:
-        for chunk in response.iter_bytes():
-            data += chunk
-            if len(data) > 64 * KiB:
-                break
-    except httpx.HTTPError:
-        pass
-    finally:
-        response.close()
-    try:
-        answer = json.loads(data.decode("utf-8"))
-    except ValueError:  # UnicodeDecodeError is one too
-        return {}
+    """The JSON object of a refused download (its first 64 KiB, in 10 seconds at most: http.read_error()); {} when it
+    has none. Closes the response."""
+    answer = json_or_none(http.read_error(response))
     return answer if isinstance(answer, dict) else {}
 
 
@@ -448,7 +441,7 @@ class BaiduNetdiskDriver(StorageDriver):
     trusted_hosts: ClassVar[tuple[str, ...]] = ("baidu.com", "baidupcs.com")
     secure_transport: ClassVar[bool] = True
     page_size: ClassVar[int] = 1000  # entries per list call (Baidu's docs: at most 1000)
-    max_pages: ClassVar[int] = 10000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: a million entries
     listing_ttl: ClassVar[float] = 30.0  # seconds a listing serves lookups
     guard_ttl: ClassVar[float] = 5.0  # seconds it can also tell that a name is free
     link_ttl: ClassVar[float] = 3600.0  # seconds a dlink is reused (Baidu: valid 8 hours)
@@ -539,8 +532,9 @@ class BaiduNetdiskDriver(StorageDriver):
         """GET Baidu's token endpoint (as its docs do) with the app's AppKey and SecretKey; the answer with the tokens."""
         app_key, secret = cls._app(config)
         try:
-            response = client.get(_url(cls.oauth_root + "/oauth/2.0/token",
-                                       {**fields, "client_id": app_key, "client_secret": secret}))
+            request = client.build_request("GET", _url(cls.oauth_root + "/oauth/2.0/token",
+                                                       {**fields, "client_id": app_key, "client_secret": secret}))
+            response = http.fetch(client, request, service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         status = response.status_code
@@ -634,17 +628,21 @@ class BaiduNetdiskDriver(StorageDriver):
 
     def _call(self, method: str, url: str, params: Mapping[str, Any], *, data: Mapping[str, Any] | None = None,
               content: Callable[[], Iterator[bytes]] | None = None, headers: Mapping[str, str] | None = None,
-              pace: bool = True) -> dict[str, Any]:
+              pace: bool = True, slow: bool = False) -> dict[str, Any]:
         """One call with the access token in the query; the answer when it reports no error, else DriverError. A
-        refused token is refreshed once and the call made again (`content` makes the body afresh)."""
+        refused token is refreshed once and the call made again (`content` makes the body afresh). The call has
+        http.CALL_SECONDS in all, the try after a refresh included; none for an upload's slice (`content`), which takes
+        as long as its bytes do, nor for one Baidu may work on for long (`slow`)."""
         refreshed = False
+        ends = None if slow or content is not None else time.monotonic() + http.CALL_SECONDS
         while True:
             token = self._token()
             if pace:
                 self._limiter.wait()
             try:
-                response = self._http.request(method, _url(url, {**params, "access_token": token}), data=data,
-                                              content=content() if content is not None else None, headers=headers)
+                request = self._http.build_request(method, _url(url, {**params, "access_token": token}), data=data,
+                                                   content=content() if content is not None else None, headers=headers)
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise _Transient(transport_error(error, SERVICE).message) from None
             answer = _answer(response)
@@ -659,8 +657,8 @@ class BaiduNetdiskDriver(StorageDriver):
             raise self._refusal(token, answer)
 
     def _xpan(self, method: str, api: str, params: Mapping[str, Any],
-              data: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return self._call(method, self.api_root + api, params, data=data)
+              data: Mapping[str, Any] | None = None, *, slow: bool = False) -> dict[str, Any]:
+        return self._call(method, self.api_root + api, params, data=data, slow=slow)
 
     def _secure(self, url: Any) -> str | None:
         """`url` when it may get the access token: http(s) on a trusted host, http made https. None otherwise."""
@@ -701,8 +699,9 @@ class BaiduNetdiskDriver(StorageDriver):
         """Everything in the folder at `path`, from Baidu (all pages)."""
         folder = self._abs(path)
         items: dict[str, _Item] = {}
+        pages = Pages(SERVICE, self.max_pages)
         start = 0
-        for _ in range(self.max_pages):
+        while True:
             answer = self._xpan("GET", "/rest/2.0/xpan/file", {"method": "list", "dir": folder, "start": start,
                                                                 "limit": self.page_size})
             entries = answer.get("list")
@@ -717,7 +716,8 @@ class BaiduNetdiskDriver(StorageDriver):
             if len(entries) < self.page_size:
                 return items
             start += len(entries)
-        raise BackendError(gettext("The Baidu Netdisk file list never ends. Please try again later."))
+            # The next page, unless a page of nothing new says Baidu ignores start (or there are too many).
+            pages.next_page(start, [raw.get("fs_id") for raw in entries if isinstance(raw, dict)])
 
     def _listing(self, path: str, *, within: float | None = None, fresh: bool = False) -> dict[str, _Item]:
         """What is in the folder at `path`: the cached listing when Baidu gave it at most `within` seconds ago
@@ -967,9 +967,10 @@ class BaiduNetdiskDriver(StorageDriver):
         servers = self._upload_servers(target, upload_id)
         for index in _needed(answer.get("block_list"), len(source.blocks)):
             self._put_slice(servers, target, upload_id, index, source)
+        # Without a deadline: Baidu makes the file of its slices before it answers, which takes longer the larger it is.
         self._xpan("POST", "/rest/2.0/xpan/file", {"method": "create"}, {
             "path": target, "size": str(source.size), "isdir": "0", "block_list": blocks, "uploadid": upload_id,
-            "rtype": "3"})
+            "rtype": "3"}, slow=True)
 
     def write(self, path: str, data: BinaryIO, size: int) -> None:
         if path == paths.ROOT:
@@ -999,12 +1000,14 @@ class BaiduNetdiskDriver(StorageDriver):
         self._make_folder(path)
 
     def _manage(self, opera: str, filelist: list[Any], *changed: str) -> None:
-        """One filemanager call (copy, move, rename, delete), synchronous, failing when the target is taken."""
+        """One filemanager call (copy, move, rename, delete), synchronous, failing when the target is taken. A copy has
+        no deadline: Baidu copies a whole folder before it answers."""
         form = {"async": "0", "filelist": json.dumps(filelist, ensure_ascii=False)}
         if opera != "delete":
             form["ondup"] = "fail"
         try:
-            answer = self._xpan("POST", "/rest/2.0/xpan/file", {"method": "filemanager", "opera": opera}, form)
+            answer = self._xpan("POST", "/rest/2.0/xpan/file", {"method": "filemanager", "opera": opera}, form,
+                                slow=opera == "copy")
         finally:
             self._changed(*changed)
         items = answer.get("info")

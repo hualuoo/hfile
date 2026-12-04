@@ -37,9 +37,12 @@ Requests
     everything else, 0x7F too, is escaped as \\uXXXX (json.dumps does that). A throttled call (429, or 409
     too_many_write_operations) is sent again after a Retry-After of at most `throttle_wait` seconds where the
     request can be sent again (not a streamed upload from data that can't seek back), twice at most; then
-    BackendError.
+    BackendError. A call has http.CALL_SECONDS in all, its tries included, and its answer is read up to
+    http.ANSWER_BYTES (http.fetch()); an upload's bytes have no deadline, as they take as long as they do, nor have
+    finishing an upload session and a copy, which Dropbox may work on for long before it answers.
 
-    Other calls: list_folder and list_folder/continue (cursor paging), get_metadata, create_folder_v2, delete_v2
+    Other calls: list_folder and list_folder/continue (cursor paging, at most `max_pages` pages; a cursor given
+    before or a page of nothing new is an error: _cloud.Pages), get_metadata, create_folder_v2, delete_v2
     (to Dropbox's deleted files, which it keeps for a while), move_v2 and copy_v2 (autorename false: a taken name
     is AlreadyExists), search_v2 and search/continue_v2.
 
@@ -92,11 +95,14 @@ from django.utils.translation import gettext as _, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     TokenCache,
     as_int,
     exact_body,
     json_or_none,
     origin,
+    parse_json,
     parse_time,
     position,
     range_header,
@@ -245,8 +251,9 @@ class DropboxDriver(StorageDriver):
     content_root: ClassVar[str] = "https://content.dropboxapi.com"
     authorize_endpoint: ClassVar[str] = "https://www.dropbox.com/oauth2/authorize"
 
-    #: Entries per list_folder page (Dropbox takes 1 to 2000).
+    #: Entries per list_folder page (Dropbox takes 1 to 2000), and pages of one listing at most.
     page_size: ClassVar[int] = 2000
+    max_pages: ClassVar[int] = MAX_PAGES
     #: Bytes up to which write() uses one /files/upload (its limit: 150 MiB); above it an upload session.
     single_upload_limit: ClassVar[int] = 150 * 1024 * 1024
     #: Bytes per upload session request: a multiple of 4 MiB, at most 150 MiB.
@@ -322,8 +329,9 @@ class DropboxDriver(StorageDriver):
         if not app_key or not app_secret:
             raise AuthError(_("Fill in the app key and app secret first."))
         try:
-            response = client.post(f"{cls.api_root}/oauth2/token",
-                                   data={"client_id": app_key, "client_secret": app_secret, **fields})
+            request = client.build_request("POST", f"{cls.api_root}/oauth2/token",
+                                           data={"client_id": app_key, "client_secret": app_secret, **fields})
+            response = http.fetch(client, request, service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from error
         answer = json_or_none(response)
@@ -362,7 +370,8 @@ class DropboxDriver(StorageDriver):
         self.log.debug("refreshing the access token")
         answer = self._token_request(self._http, self.config,
                                      {"grant_type": "refresh_token", "refresh_token": refresh_token})
-        return answer["access_token"], float(as_int(answer.get("expires_in")) or 14400)
+        # Four hours, Dropbox says; at most a day here: a number of hundreds of digits is too large for float().
+        return answer["access_token"], float(min(as_int(answer.get("expires_in")) or 14400, 24 * 3600))
 
     # -- requests
 
@@ -382,12 +391,15 @@ class DropboxDriver(StorageDriver):
     def _send(self, url: str, *, payload: Any = None, arg: Any = None,
               content: bytes | Callable[[], Iterable[bytes]] | None = None, length: int | None = None,
               headers: Mapping[str, str] | None = None, stream: bool = False, rooted: bool = True,
-              repeatable: bool = True) -> httpx.Response:
+              repeatable: bool = True, slow: bool = False) -> httpx.Response:
         """One call with the access token (and the path root, when `rooted`). RPC routes get `payload` as JSON body;
         content routes get `arg` in the Dropbox-API-Arg header and `content` as the body: bytes, or a function
         giving the chunks of a body of `length` bytes, called for each try. Sent again, when `repeatable`, after
         an expired token, a changed root or a short throttle. An answer below 300 is returned (stream=True: its
-        body unread); any other raises."""
+        body unread); any other raises. An answer that isn't streamed is read whole, by http.CALL_SECONDS from the
+        first try (http.fetch()); without a deadline when the body is an upload's bytes, which take as long as they
+        do, or the call one Dropbox may work on for long (`slow`)."""
+        ends = None if slow or content else time.monotonic() + http.CALL_SECONDS
         attempt = 0
         while True:
             attempt += 1
@@ -406,7 +418,8 @@ class DropboxDriver(StorageDriver):
             all_headers.update(headers or {})
             try:
                 request = self._http.build_request("POST", url, json=payload, content=body, headers=all_headers)
-                response = self._http.send(request, stream=stream)
+                response = (self._http.send(request, stream=True) if stream
+                            else http.fetch(self._http, request, service=SERVICE, ends=ends))
             except httpx.HTTPError as error:
                 raise _Unanswered(transport_error(error, SERVICE).message) from error
             status = response.status_code
@@ -421,7 +434,9 @@ class DropboxDriver(StorageDriver):
                 self._tokens.invalidate(token)
                 if repeatable and attempt == 1:
                     continue
-            elif status == 422 and tags[:1] == ["invalid_root"]:
+            elif status == 422 and tags[:1] == ["invalid_root"] and rooted:
+                # The root this call sent changed. Not for an unrooted call: it sent none, and it is the one
+                # _path_root() makes while it holds _root_lock, which isn't re-entrant.
                 with self._root_lock:
                     self._root_known = False
                 if repeatable and attempt < 3:
@@ -434,13 +449,14 @@ class DropboxDriver(StorageDriver):
                     continue
             raise self._error(response, tags)
 
-    def _rpc(self, route: str, arg: Mapping[str, Any] | None = None, *, rooted: bool = True) -> dict[str, Any]:
+    def _rpc(self, route: str, arg: Mapping[str, Any] | None = None, *, rooted: bool = True,
+             slow: bool = False) -> dict[str, Any]:
         """An RPC call (api.dropboxapi.com); its JSON answer."""
-        return self._answer(self._send(self.api_root + route, payload=arg, rooted=rooted))
+        return self._answer(self._send(self.api_root + route, payload=arg, rooted=rooted, slow=slow))
 
-    def _upload(self, route: str, arg: Mapping[str, Any], body: bytes) -> dict[str, Any]:
+    def _upload(self, route: str, arg: Mapping[str, Any], body: bytes, *, slow: bool = False) -> dict[str, Any]:
         """A content-upload call (content.dropboxapi.com) with a body in memory; its JSON answer."""
-        return self._answer(self._send(self.content_root + route, arg=arg, content=body))
+        return self._answer(self._send(self.content_root + route, arg=arg, content=body, slow=slow))
 
     @staticmethod
     def _answer(response: httpx.Response) -> dict[str, Any]:
@@ -557,9 +573,12 @@ class DropboxDriver(StorageDriver):
     def list(self, path: str) -> list[Entry]:
         answer = self._rpc("/2/files/list_folder", {"path": self._full(path), "limit": self.page_size})
         entries: list[Entry] = []
-        cursors: set[str] = set()
+        pages = Pages(SERVICE, self.max_pages)
         while True:
-            for metadata in answer.get("entries") or []:
+            page = answer.get("entries") or []
+            if not isinstance(page, list):
+                raise BackendError(_("%(service)s returned content that couldn't be understood.") % {"service": SERVICE})
+            for metadata in page:
                 if _usable(metadata):
                     entries.append(self._entry(metadata, paths.join(path, metadata["name"])))
             if answer.get("has_more") is not True:
@@ -567,9 +586,8 @@ class DropboxDriver(StorageDriver):
             cursor = answer.get("cursor")
             if not isinstance(cursor, str) or not cursor:
                 raise BackendError(_("%(service)s returned content that couldn't be understood.") % {"service": SERVICE})
-            if cursor in cursors:
-                raise BackendError(_("Dropbox repeated a listing cursor. Please try again later."))
-            cursors.add(cursor)
+            # The next page, unless Dropbox would go round without end: a cursor it gave before, a page of nothing new.
+            pages.next_page(cursor, [metadata.get("id") for metadata in page if isinstance(metadata, dict)])
             answer = self._rpc("/2/files/list_folder/continue", {"cursor": cursor})
 
     def stat(self, path: str) -> Entry:
@@ -591,10 +609,7 @@ class DropboxDriver(StorageDriver):
             headers["Range"] = span
         response = self._send(self.content_root + "/2/files/download", arg={"path": full}, headers=headers,
                               stream=True)
-        try:  # the file's metadata, as ASCII JSON
-            result = json.loads(response.headers.get("dropbox-api-result") or "null")
-        except ValueError:
-            result = None
+        result = parse_json(response.headers.get("dropbox-api-result") or "null")  # the file's metadata, as ASCII JSON
         result = result if isinstance(result, dict) else {}
         rev = result.get("rev")
         return response_stream(response, offset=offset, length=length, total=as_int(result.get("size")),
@@ -627,7 +642,10 @@ class DropboxDriver(StorageDriver):
         top = paths.segments(scope)
         found: dict[str, Entry] = {}  # by path: Dropbox may give a result on two pages
         for _page in range(self.search_pages):
-            for match in answer.get("matches") or []:
+            matches = answer.get("matches") or []
+            if not isinstance(matches, list):
+                raise BackendError(_("%(service)s returned content that couldn't be understood.") % {"service": SERVICE})
+            for match in matches:
                 metadata = match.get("metadata") if isinstance(match, dict) else None
                 metadata = metadata.get("metadata") if isinstance(metadata, dict) else None  # MetadataV2
                 if not _usable(metadata) or needle not in metadata["name"].casefold():
@@ -692,8 +710,10 @@ class DropboxDriver(StorageDriver):
                 raise DriverError(_("The uploaded data is incomplete: less than the size given."))
             self._append(session_id, offset, piece)
             offset += want
+        # Without a deadline: Dropbox makes the file of the pieces before it answers, the longer the larger it is.
         self._upload("/2/files/upload_session/finish",
-                     {"cursor": {"session_id": session_id, "offset": size}, "commit": self._commit(full)}, b"")
+                     {"cursor": {"session_id": session_id, "offset": size}, "commit": self._commit(full)}, b"",
+                     slow=True)
 
     def write(self, path: str, data: BinaryIO, size: int) -> None:
         if path == paths.ROOT:
@@ -735,7 +755,9 @@ class DropboxDriver(StorageDriver):
         self._rpc("/2/files/delete_v2", {"path": self._full(path)})
 
     def _relocate(self, route: str, path: str, target: str) -> None:
-        self._rpc(route, {"from_path": self._full(path), "to_path": self._full(target), "autorename": False})
+        # A copy has no deadline: Dropbox copies a whole folder before it answers.
+        self._rpc(route, {"from_path": self._full(path), "to_path": self._full(target), "autorename": False},
+                  slow=route == "/2/files/copy_v2")
 
     def rename(self, path: str, new_name: str) -> None:
         if path == paths.ROOT:

@@ -10,14 +10,17 @@ import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import paths, yandex
+from apps.storages.drivers import http, paths, yandex
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, InvalidPath, NotFound
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import FakeServer, Response
+from apps.storages.tests.fake_cloud_http import LONG, FakeServer, LongBody, Response, json_response
 from apps.storages.tests.fake_yandex import FakeYandex
+
+JSON = {"Content-Type": "application/json"}
 
 
 class FakeMixin:
@@ -244,6 +247,116 @@ class YandexTests(FakeMixin, unittest.TestCase):
             with self.assertRaises(InvalidPath):
                 call()
         self.assertEqual([e.name for e in d.list("/")], [name])
+
+    # -- the form
+
+    def test_a_token_that_cant_be_sent(self):
+        """The access token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made
+        every call fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        errors = yandex.YandexDiskDriver.validate_config({"client_id": "c", "access_token": "令牌ｔｏｋｅｎ"})
+        self.assertEqual(list(errors), ["access_token"])
+
+    # -- answers that aren't what Yandex's should be
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        d = self.new_driver()
+        d.list("/")  # its access token, before the answers slow down
+        fresh = self.new_driver()  # a refresh token only
+
+        def slowly():
+            yield b'{"type": "dir", "_embedded": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in ("/v1/disk/resources", "/token") else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in (("list", lambda: d.list("/")), ("token", lambda: fresh.list("/"))):
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        d = self.new_driver()
+        d.list("/")
+        body = LongBody(b'{"type": "dir", "_embedded": {"items": [], "total": 0}}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/v1/disk/resources" else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """An upload's PUT takes as long as its bytes do: it has no deadline (http.fetch()'s ends None); the other
+        calls http.CALL_SECONDS."""
+        d = self.new_driver()
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            self.put(d, "/a.txt", b"abc")
+        what = lambda call: "the upload link" if call.args[1].url.path.startswith("/links/") else call.args[1].url.path
+        untimed = {what(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None}
+        timed = {what(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual(untimed, {"the upload link"})
+        self.assertLessEqual({"/v1/disk/resources", "/v1/disk/resources/upload"}, timed)
+        self.assertEqual(d.open("/a.txt").read(), b"abc")
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the items of the nth page of a listing of a folder of 1000, each
+        asked for with the offset put in `asked`; after 50, none (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path != "/v1/disk/resources" or request.arg("limit") is None:
+                return None
+            asked.append(request.arg("offset"))
+            items = page(len(asked)) if len(asked) < 50 else []
+            return json_response({"type": "dir", "_embedded": {"items": items, "total": 1000}})
+        return answer
+
+    @staticmethod
+    def item(name):
+        return {"name": name, "path": "disk:/" + name, "type": "file", "size": 1, "modified": "2026-01-02T03:04:05+00:00"}
+
+    def test_pages_of_nothing_new(self):
+        """A page of nothing new (Yandex ignoring the offset) ends a listing with an error: it was asked for again
+        10,000 times."""
+        d = self.new_driver()
+        d.list("/")
+        asked = []
+        with self.fake.server.intercepting(self.pages(lambda n: [self.item("a.txt"), self.item("b.txt")], asked)), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["0", "2"])
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver()
+        d.list("/")
+        d.max_pages = 3
+        asked = []
+        with self.fake.server.intercepting(self.pages(lambda n: [self.item(f"{n}.txt")], asked)), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["0", "1", "2"])
+
+    def test_numbers_and_json_of_too_much(self):
+        """int() refuses more than 4300 digits and json a nesting too deep (ValueError, RecursionError: a 500 at the
+        site): a size of more digits than a 64-bit number has isn't known, nor a total (the listing ends), and an
+        answer nested so deep can't be understood."""
+        d = self.new_driver()
+        d.list("/")
+        huge = lambda request: (json_response({"type": "dir", "_embedded": {
+            "items": [{**self.item("a.bin"), "size": "1" * 5000}], "total": "1" * 5000}})
+            if request.path == "/v1/disk/resources" else None)
+        with self.fake.server.intercepting(huge):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("a.bin", None)])
+        deep = lambda request: (Response(200, b"[" * 20000 + b"]" * 20000, JSON)
+                                if request.path == "/v1/disk/resources" else None)
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
 
 
 if __name__ == "__main__":

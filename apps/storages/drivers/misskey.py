@@ -12,7 +12,8 @@ Paths
     has none: calls about it leave folderId (parentId) out, or send null [docs]. Paths are found by listing from the
     root down to `base_path` (IdDriver). A folder is listed in two parts, drive/folders and drive/files, each
     `page_size` (at most 100) a page, newest first, the next page asked for with untilId, the id of the last one [docs;
-    source: makePaginationQuery in core/QueryService.ts]. Neither checks that the folder exists [source:
+    source: makePaginationQuery in core/QueryService.ts], at most `max_pages` pages (an untilId given before, or a
+    page of nothing new, is an error: _cloud.Pages). Neither checks that the folder exists [source:
     server/api/endpoints/drive/files.ts, folders.ts], so a folder that lists nothing is asked for with
     drive/folders/show, which answers NO_SUCH_FOLDER for one deleted elsewhere [docs]. Names aren't unique in a folder:
     Misskey keeps several files or folders of one name, and finds a name as it is spelled [source: models/DriveFile.ts,
@@ -33,7 +34,9 @@ Requests
     [docs]. Errors are {"error": {"code", "message", "id"}} with the HTTP status [docs]: 400 for the client's
     (NO_SUCH_FILE, NO_SUCH_FOLDER, INVALID_FILE_NAME ...), 401, 403, 413, 429 RATE_LIMIT_EXCEEDED with Retry-After, 500
     INTERNAL_ERROR [docs; source: ApiCallService.ts]. A path without an endpoint answers 404 [source:
-    server/api/ApiServerService.ts].
+    server/api/ApiServerService.ts]. A call has http.CALL_SECONDS, and its answer is read up to http.ANSWER_BYTES
+    (http.fetch()): the server is the admin's to fill in, maybe someone else's. An upload has no deadline but
+    `upload_timeout` for each read, as it takes as long as its bytes do (see Uploads).
 
 Changes
     mkdir: drive/folders/create; rename and move: drive/files/update (name, folderId), drive/folders/update (name,
@@ -93,6 +96,7 @@ import itertools
 import math
 import re
 import secrets
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, BinaryIO, ClassVar
 
@@ -102,7 +106,10 @@ from django.utils.translation import gettext, gettext_lazy, ngettext
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     parse_time,
@@ -201,7 +208,7 @@ class MisskeyDriver(IdDriver):
 
     # Tuning; tests make them small.
     page_size: ClassVar[int] = 100  # the most a listing takes
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: 100,000 files, and as many folders
     upload_timeout: ClassVar[float] = 600.0  # seconds to wait for the answer to an upload
 
     def __init__(self, config: Mapping[str, Any], *, on_update: Callable[[dict[str, Any]], None] | None = None):
@@ -225,7 +232,8 @@ class MisskeyDriver(IdDriver):
             url = None
         if url is None or url.scheme not in ("http", "https") or not url.host:
             errors["url"] = gettext("The address should start with http:// or https://, like https://misskey.example.")
-        if not str(config.get("access_token") or "").isascii():  # it goes in a header, which takes ASCII only
+        # It goes in a header, which takes printable ASCII only; the driver strips the spaces around it.
+        if check_header(str(config.get("access_token") or "").strip(), gettext("Access token")):
             errors["access_token"] = gettext("A Misskey access token has only ASCII letters and digits. Please copy it again from Misskey.")
         return errors
 
@@ -234,16 +242,19 @@ class MisskeyDriver(IdDriver):
     def _call(self, endpoint: str, body: Mapping[str, Any] | None = None, *, timeout: float | None = None,
               **kwargs: Any) -> Any:
         """POST /api/<endpoint> with the token in its header: the JSON answer (None for 204), else _failure()'s
-        DriverError. The body is `body` as JSON, unless `content` and its headers are given."""
+        DriverError. The body is `body` as JSON, unless `content` and its headers are given: an upload, which has no
+        deadline (it takes as long as its bytes do); any other call has http.CALL_SECONDS (http.fetch())."""
         headers = dict(kwargs.pop("headers", {}))
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        ends = None if "content" in kwargs else time.monotonic() + http.CALL_SECONDS
         if "content" not in kwargs:
             kwargs["json"] = dict(body or {})
         if timeout is not None:
             kwargs["timeout"] = httpx.Timeout(timeout, connect=http.CONNECT_TIMEOUT)
         try:
-            response = self._http.post(f"{self._api}/{endpoint}", headers=headers, **kwargs)
+            request = self._http.build_request("POST", f"{self._api}/{endpoint}", headers=headers, **kwargs)
+            response = http.fetch(self._http, request, service=SERVICE, ends=ends)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         if 300 <= response.status_code < 400:
@@ -305,10 +316,13 @@ class MisskeyDriver(IdDriver):
                                        "(HTTP 413). Misskey's own limit is maxFileSize in its configuration file, 250 MiB "
                                        "by default."))
         if status == 429:
-            if "retry-after" not in response.headers:
+            # Misskey's limits are by the hour: a wait of more than a day isn't one (a run of hundreds of digits is
+            # float("inf"), which math.ceil() refuses).
+            wait = retry_after(response, longest=24 * 3600.0) if "retry-after" in response.headers else None
+            if wait is None:
                 return BackendError(gettext("%(service)s is rate-limiting: too many requests. Please try again later.")
                                     % {"service": SERVICE})
-            minutes = max(1, math.ceil(retry_after(response, longest=math.inf) / 60))
+            minutes = max(1, math.ceil(wait / 60))
             return BackendError(ngettext("Misskey limits the folders and files an account may make in an hour (by "
                                          "default 10 folders and 120 uploads). Please try again in %(minutes)s minute.",
                                          "Misskey limits the folders and files an account may make in an hour (by "
@@ -327,7 +341,8 @@ class MisskeyDriver(IdDriver):
         """What drive/folders or drive/files lists of the folder: all pages, newest first."""
         body: dict[str, Any] = {"limit": self.page_size, **_in(folder_id, "folderId")}
         nodes: dict[str, _Node] = {}  # by id
-        for _ in range(self.max_pages):
+        pages = Pages(SERVICE, self.max_pages)
+        while True:
             page = self._call(endpoint, body)
             if not isinstance(page, list):
                 raise _unreadable()
@@ -338,10 +353,12 @@ class MisskeyDriver(IdDriver):
             if len(page) < self.page_size:
                 return list(nodes.values())
             last = page[-1].get("id") if isinstance(page[-1], dict) else None
-            if not isinstance(last, str) or not _ID.fullmatch(last) or last == body.get("untilId"):
+            if not isinstance(last, str) or not _ID.fullmatch(last):
                 raise _unreadable()
+            # The next page, unless the server would go round without end: an untilId it gave before (the one just
+            # before too: a page that ends where it was asked to start), a page of nothing new.
+            pages.next_page(last, [item.get("id") for item in page if isinstance(item, dict)])
             body = {**body, "untilId": last}
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
 
     def _children(self, folder_id: str) -> list[_Node]:
         return self._pages("drive/folders", folder_id, is_dir=True) + self._pages("drive/files", folder_id, is_dir=False)
@@ -383,12 +400,28 @@ class MisskeyDriver(IdDriver):
         if not node.is_dir:
             self._call("drive/files/delete", {"fileId": node.id})  # for good: Misskey has no trash
             return
-        for child in self._children(node.id):  # Misskey deletes empty folders only
+        # Misskey deletes empty folders only: the files in the folder and in the folders below it go first, then the
+        # folders, the deepest first. From a list, not by recursion: a chain of folders made in Misskey may be deeper
+        # than Python's recursion limit (RecursionError).
+        folders = [node]  # each folder after the one it is in
+        index = 0
+        while index < len(folders):
+            for child in self._children(folders[index].id):
+                if child.is_dir:
+                    folders.append(child)
+                    continue
+                try:
+                    self._call("drive/files/delete", {"fileId": child.id})
+                except NotFound:  # gone meanwhile
+                    pass
+            index += 1
+        for folder in reversed(folders):
             try:
-                self._delete_node(child, node.id)
-            except NotFound:  # gone meanwhile
-                pass
-        self._call("drive/folders/delete", {"folderId": node.id})
+                self._call("drive/folders/delete", {"folderId": folder.id})
+            except NotFound:
+                if folder is node:  # the folder to delete isn't there
+                    raise
+                # one in it, gone meanwhile
 
     def _rename_node(self, node: Node, name: str) -> None:
         if node.is_dir:

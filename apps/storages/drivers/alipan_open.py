@@ -7,8 +7,9 @@ gogo34oi2gy98w5d, ezlzok, dp9gn443hh8oksgd, gzeh9ecpxihziqrc, get3mkr677pf10ws).
 Paths
     Paths are found by listing from the root folder ("root") of the drive (IdDriver): the resource library or
     the backup drive, from getDriveInfo, as `drive` says. Listings are /openFile/list, `page_size` (at most 100)
-    a call, while it gives a next_marker. Alipan allows several files or folders of one name in a folder; see
-    _ids for which one a path finds.
+    a call, while it gives a next_marker, at most `max_pages` calls (a marker given before, or a page of nothing
+    new, is an error: _cloud.Pages). Alipan allows several files or folders of one name in a folder; see _ids for
+    which one a path finds.
 
 Login
     The admin's own app on the open platform (https://www.alipan.com/developer): its App ID and secret, this
@@ -25,9 +26,11 @@ Login
 Requests
     Per user, over all apps: /openFile/list 40 calls in 10 seconds, getDownloadUrl 10 in 10 seconds, the others
     15 a second and 150 in 10 seconds. Calls are paced below that (`list_rate`, `link_rate`, `call_rate` a
-    second). A 429 TooManyRequests says how long to wait in x-retry-after (milliseconds): the call waits that
-    long and is tried again, for at most `throttle_wait` seconds (Alipan treats retrying without waiting as an
-    attack).
+    second). A 429 TooManyRequests says how long to wait in x-retry-after (milliseconds; a second when it says
+    none, 0 or less): the call waits that long and is tried again, for at most `throttle_wait` seconds (Alipan
+    treats retrying without waiting as an attack). A call has http.CALL_SECONDS in all, its tries included, and its
+    answer is read up to http.ANSWER_BYTES (http.fetch()); a part of an upload has no deadline, as it takes as long
+    as its bytes do, nor has /openFile/complete, which Alipan may work on for long before it answers.
 
 Changes
     mkdir: /openFile/create (type folder, check_name_mode refuse; the answer's "exist" says the name was taken).
@@ -84,9 +87,12 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     RateLimiter,
     TTLCache,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     parse_time,
@@ -204,7 +210,7 @@ class AlipanOpenDriver(IdDriver):
     # Endpoints and tuning; tests point them at a fake.
     api_root: ClassVar[str] = "https://openapi.alipan.com"
     page_size: ClassVar[int] = 100
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: 100,000 items
     part_size: ClassVar[int] = 20 * 1024 * 1024
     max_parts: ClassVar[int] = 10_000
     link_ttl: ClassVar[float] = 600.0
@@ -241,6 +247,8 @@ class AlipanOpenDriver(IdDriver):
     @classmethod
     def validate_config(cls, config: Mapping[str, Any]) -> dict[str, str]:
         errors = cls.base_path_errors(config)
+        if (message := check_header(str(config.get("access_token") or ""), gettext("Access token"))):  # in a header
+            errors["access_token"] = message
         expires = config.get("token_expires_at")
         if expires is not None and (type(expires) is not int or expires < 0):
             errors["token_expires_at"] = gettext("The access token expiry should be an integer of at least 0 (Unix seconds).")
@@ -282,12 +290,13 @@ class AlipanOpenDriver(IdDriver):
                        client: httpx.Client | None = None) -> dict[str, Any]:
         client_id, secret = cls._app(config)
         body = {"client_id": client_id, "client_secret": secret, **fields}
+        url = cls.api_root + "/oauth/access_token"
         try:
             if client is not None:
-                response = client.post(cls.api_root + "/oauth/access_token", json=body)
+                response = http.fetch(client, client.build_request("POST", url, json=body), service=SERVICE)
             else:
                 with http.client() as own:
-                    response = own.post(cls.api_root + "/oauth/access_token", json=body)
+                    response = http.fetch(own, own.build_request("POST", url, json=body), service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from None
         answer = json_or_none(response)
@@ -341,17 +350,21 @@ class AlipanOpenDriver(IdDriver):
     # -- requests
 
     def _post(self, api: str, body: Mapping[str, Any] | Callable[[str], Mapping[str, Any]], *,
-              pace: RateLimiter | None = None, accept: tuple[str, ...] = ()) -> dict[str, Any]:
+              pace: RateLimiter | None = None, accept: tuple[str, ...] = (), slow: bool = False) -> dict[str, Any]:
         """One call of the API (a JSON POST): its answer, or a DriverError. `body` may be made from the access
-        token (a rapid upload's proof). `accept`: error codes given back as answers (with their "code")."""
+        token (a rapid upload's proof). `accept`: error codes given back as answers (with their "code"). The call
+        has http.CALL_SECONDS in all, its tries included, unless Alipan may work on it for long (`slow`)."""
         refreshed = False
         deadline = time.monotonic() + self.throttle_wait
+        ends = None if slow else time.monotonic() + http.CALL_SECONDS
         while True:
             token = self._access_token()
             (pace or self._pace_call).wait()
             try:
-                response = self._http.post(self.api_root + api, json=body(token) if callable(body) else body,
-                                           headers={"Authorization": f"Bearer {token}"})
+                request = self._http.build_request("POST", self.api_root + api,
+                                                   json=body(token) if callable(body) else body,
+                                                   headers={"Authorization": f"Bearer {token}"})
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             answer = json_or_none(response)
@@ -366,7 +379,8 @@ class AlipanOpenDriver(IdDriver):
                 self._refresh_after_refusal(token)
                 continue
             if response.status_code == 429:
-                wait = (as_int(response.headers.get("x-retry-after")) or 1000) / 1000  # milliseconds
+                wait = as_int(response.headers.get("x-retry-after"))  # milliseconds; none, 0 or less: a second
+                wait = (wait if wait is not None and wait > 0 else 1000) / 1000
                 if time.monotonic() + wait <= deadline:
                     time.sleep(wait)
                     continue
@@ -437,8 +451,9 @@ class AlipanOpenDriver(IdDriver):
     def _fetch(self, folder_id: str) -> list[_Item]:
         drive = self._drive()
         nodes: list[_Item] = []
+        pages = Pages(SERVICE, self.max_pages)
         marker = ""
-        for _ in range(self.max_pages):
+        while True:
             try:
                 answer = self._post("/adrive/v1.0/openFile/list", {
                     "drive_id": drive, "parent_file_id": folder_id, "limit": self.page_size, "marker": marker,
@@ -449,10 +464,11 @@ class AlipanOpenDriver(IdDriver):
             if not isinstance(items, list):
                 raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
             nodes += [node for node in map(_item_node, items) if node is not None]
-            marker = answer.get("next_marker") or ""
-            if not marker:
+            marker = answer.get("next_marker")
+            if not isinstance(marker, str) or not marker:
                 return nodes
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            # The next page, unless Alipan would go round without end: a marker it gave before, a page of nothing new.
+            pages.next_page(marker, [item.get("file_id") for item in items if isinstance(item, dict)])
 
     def _create_node(self, parent_id: str, name: str) -> _Item:
         answer = self._post(CREATE, {"drive_id": self._drive(), "parent_file_id": parent_id, "name": name,
@@ -531,8 +547,11 @@ class AlipanOpenDriver(IdDriver):
             if at is not None:
                 data.seek(at)
             try:
-                # No Content-Type: the upload URL is signed without one.
-                response = self._http.put(url, content=exact_body(data, length), headers={"Content-Length": str(length)})
+                # No Content-Type: the upload URL is signed without one. No deadline: a part takes as long as its
+                # bytes do.
+                request = self._http.build_request("PUT", url, content=exact_body(data, length),
+                                                   headers={"Content-Length": str(length)})
+                response = http.fetch(self._http, request, service=SERVICE, ends=None)
             except httpx.HTTPError as error:
                 if attempt + 1 < tries:
                     time.sleep(self.retry_delay)
@@ -582,7 +601,9 @@ class AlipanOpenDriver(IdDriver):
             raise BackendError(gettext("The answer from %(service)s couldn't be understood. Please try again later.") % {"service": SERVICE})
         if not answer.get("rapid_upload"):
             self._put_parts(drive, file_id, upload_id, answer.get("part_info_list"), data, start, size, part)
-        done = self._post("/adrive/v1.0/openFile/complete", {"drive_id": drive, "file_id": file_id, "upload_id": upload_id})
+        # No deadline: Alipan makes the file of the parts before it answers, the longer the larger it is.
+        done = self._post("/adrive/v1.0/openFile/complete",
+                          {"drive_id": drive, "file_id": file_id, "upload_id": upload_id}, slow=True)
         node = _item_node({"file_id": file_id, "name": name, "size": size, **done, "type": "file"})
         return node if node is not None and node.id == file_id else None
 

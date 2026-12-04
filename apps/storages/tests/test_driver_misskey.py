@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import io
 import os
+import sys
+import time
 import unittest
 from unittest import mock
 
@@ -17,9 +19,11 @@ from apps.storages.drivers import http
 from apps.storages.drivers.base import AuthError, BackendError, DriverError, InvalidPath, NotFound, Unsupported
 from apps.storages.drivers.misskey import MisskeyDriver
 from apps.storages.tests.contract import DriverContract
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_misskey import MIB, MISSKEY_DEFAULTS, FakeMisskey
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(64))  # a type Misskey finds in the content
+JSON = {"Content-Type": "application/json"}
 
 
 def driver_class(**attrs):
@@ -387,6 +391,22 @@ class MisskeyTests(FakeMixin, unittest.TestCase):
         self.assertEqual(deletes[-1]["json"], {"folderId": folder.id})
         self.assertTrue(all(call["status"] == 204 for call in deletes))
 
+    def test_delete_folders_deeper_than_the_stack(self):
+        """What is in a folder is deleted from a list, the deepest folders first, not by recursion: a chain of
+        folders made in Misskey deeper than Python's recursion limit ended with RecursionError, a 500 at the site."""
+        depth = sys.getrecursionlimit() + 100
+        with self.fake.lock:
+            parent = self.fake._add_folder(self.user, None, "top").id
+            for _ in range(depth):
+                parent = self.fake._add_folder(self.user, parent, "d").id
+            self.fake._add_file(self.user, parent, "deepest.txt", b"x", "deepest.txt")
+        self.fake.mkdirs(self.user, "/keep")
+        d = self.new_driver()
+        d.delete("/top")
+        self.assertEqual(self.names(d, "/"), ["keep"])
+        self.assertEqual([folder.name for folder in self.fake.folders.values()], ["keep"])
+        self.assertEqual(self.fake.files, {})
+
     def test_copies_are_the_sites(self):
         d = self.new_driver()
         self.put(d, "/a.txt", b"a")
@@ -489,10 +509,118 @@ class MisskeyTests(FakeMixin, unittest.TestCase):
 
     def test_a_redirect(self):
         d = self.new_driver()
-        response = httpx.Response(302, headers={"Location": "https://login.example.com/"})
-        with mock.patch.object(d._http, "post", return_value=response):
+        redirect = lambda request: (Response(302, b"", {"Location": "https://login.example.com/"})
+                                    if request.path.startswith("/api/") else None)
+        with self.fake.server.intercepting(redirect):
             with self.assertRaises(BackendError):
                 d.list("/")
+
+    def test_a_retry_after_too_long_to_tell(self):
+        """A 429 whose Retry-After is a run of hundreds of digits (as long as no limit of Misskey's) was an
+        OverflowError (a 500 at the site): it is the rate limit, without the minutes."""
+        body = {"error": {"code": "RATE_LIMIT_EXCEEDED", "message": "m", "id": "x"}}
+        limited = MisskeyDriver._failure(httpx.Response(429, json=body, headers={"Retry-After": "9" * 400}),
+                                         "drive/folders/create")
+        self.assertIsInstance(limited, BackendError)
+        d = self.new_driver()
+        answer = lambda request: (json_response(body, 429, {"Retry-After": "9" * 400})
+                                  if request.path == "/api/drive/folders/create" else None)
+        with self.fake.server.intercepting(answer), self.assertRaises(BackendError):
+            d.mkdir("/x")
+
+    # -- answers that aren't what Misskey's should be
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all: httpx only limits each read, so an answer coming slowly but steadily
+        held the call (and the admin waiting on \u6d4b\u8bd5\u8fde\u63a5) as long as it went on."""
+        d = self.new_driver()
+
+        def slowly():
+            yield b"["
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path == "/api/drive/folders" else None)
+        started = time.monotonic()
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it went
+        on. The server is the admin's to fill in, maybe someone else's."""
+        d = self.new_driver()
+        body = LongBody(b"[]")
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/api/drive/folders" else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """An upload takes as long as its bytes do, and Misskey answers once it stored the file: it has no deadline
+        (http.fetch()'s ends None), only upload_timeout for each read; the other calls http.CALL_SECONDS."""
+        d = self.new_driver()
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            self.put(d, "/f/a.txt", b"abc")
+        untimed = [call.args[1] for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None]
+        timed = {call.args[1].url.path for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual([request.url.path for request in untimed], ["/api/drive/files/create"])
+        self.assertEqual(untimed[0].extensions["timeout"]["read"], MisskeyDriver.upload_timeout)
+        self.assertLessEqual({"/api/drive/folders", "/api/drive/files", "/api/drive/folders/create"}, timed)
+        self.assertEqual(read(d, "/f/a.txt"), b"abc")
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the nth page of drive/files, each asked for with the untilId put
+        in `asked`; after 50, none (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path != "/api/drive/files":
+                return None
+            asked.append(request.json().get("untilId"))
+            return json_response(page(len(asked)) if len(asked) < 50 else [])
+        return answer
+
+    @staticmethod
+    def file(n):
+        return {"id": f"f{n}", "name": f"{n}.txt", "size": 1, "url": f"https://files.example/{n}",
+                "createdAt": "2026-01-02T03:04:05.000Z"}
+
+    def test_pages_that_go_round(self):
+        """An untilId given before, or a page of nothing new, ends a listing with an error: only one given by the
+        page just before was told, and a server going round two pages on was listed for max_pages (10,000) pages."""
+        d = self.new_driver(driver_class=driver_class(page_size=2))
+        round_ = lambda n: [self.file(10 + n), self.file(3 if n % 2 else 1)]  # untilId f3, f1, f3...
+        for case, page, pages in (("round", round_, 3), ("the same page", lambda n: [self.file(1), self.file(2)], 2)):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    d.list("/")
+                self.assertEqual(len(asked), pages)
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver(driver_class=driver_class(page_size=2, max_pages=3))
+        asked = []
+        endless = self.pages(lambda n: [self.file(2 * n), self.file(2 * n + 1)], asked)  # new ones on every page
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, [None, "f3", "f5"])
+
+    def test_numbers_and_json_of_too_much(self):
+        """int() refuses more than 4300 digits and json a nesting too deep (ValueError, RecursionError: a 500 at the
+        site): a size of more digits than a 64-bit number has isn't known, an answer nested so deep can't be
+        understood."""
+        d = self.new_driver()
+        huge = lambda request: (json_response([{**self.file(1), "size": "1" * 5000}])
+                                if request.path == "/api/drive/files" else None)
+        with self.fake.server.intercepting(huge):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("1.txt", None)])
+        deep = lambda request: (Response(200, b"[" * 20000 + b"]" * 20000, JSON)
+                                if request.path == "/api/drive/files" else None)
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
 
     # -- settings
 
@@ -506,6 +634,15 @@ class MisskeyTests(FakeMixin, unittest.TestCase):
         d = MisskeyDriver({"url": " https://misskey.example/ ", "access_token": " abc "})
         self.addCleanup(d.close)
         self.assertEqual((d._api, d._token), ("https://misskey.example/api", "abc"))
+
+    def test_a_token_that_cant_be_sent(self):
+        """The token goes in a header, which takes printable ASCII only: a control character in it (a tab, DEL) was
+        let through, and every call failed. The spaces around it are the driver's to strip."""
+        check = MisskeyDriver.validate_config
+        for token in ("\uff41\uff42\uff43", "ab\tc", "ab\x7fc"):
+            with self.subTest(token=token):
+                self.assertEqual(list(check({"url": "https://misskey.example", "access_token": token})), ["access_token"])
+        self.assertEqual(check({"url": "https://misskey.example", "access_token": " abc\n"}), {})
 
     def test_params_follow_the_forms_rules(self):
         """apps.storages.tests.test_config's checks, for this driver before it is registered."""

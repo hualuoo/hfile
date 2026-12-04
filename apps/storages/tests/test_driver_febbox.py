@@ -11,6 +11,7 @@ through the API.
 from __future__ import annotations
 
 import io
+import json
 import time
 import unittest
 from unittest import mock
@@ -18,12 +19,16 @@ from unittest import mock
 import httpx
 
 from apps.storages import config
+from apps.storages.drivers import http
 from apps.storages.drivers._cloud import exact_body
 from apps.storages.drivers._ids import IdDriver, Node, now
 from apps.storages.drivers.base import AuthError, BackendError, DriverError, NotFound, Unsupported
 from apps.storages.drivers.febbox import FebBoxDriver
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_febbox import FakeFebBox, failure, success
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
+from apps.storages.tests.fake_febbox import FakeFebBox, failure, multipart, success
+
+JSON = {"Content-Type": "application/json"}
 
 
 class UploadingFebBoxDriver(FebBoxDriver):
@@ -356,15 +361,146 @@ class FebBoxTests(FakeMixin, unittest.TestCase):
         self.assertNotIsInstance(caught.exception, (AuthError, BackendError))
         self.assertIn("-2", caught.exception.message)
         self.assertIn("system busy", caught.exception.message)
-        empty = httpx.Response(200, json={"code": 1, "msg": "success", "data": {"file_list": [], "has_more": 0}})
-        with mock.patch.object(d._http, "post", side_effect=[httpx.Response(429, text="slow down"), empty]) as post:
+        d.list("/")  # its token, before the answers below
+        answers = [Response(429, b"slow down", {"Content-Type": "text/plain; charset=utf-8"}),
+                   json_response({"code": 1, "msg": "success", "data": {"file_list": [], "has_more": 0}})]
+        asked = []
+        throttled = lambda request: (asked.append(request) or answers.pop(0)) if request.path == "/oauth" else None
+        with self.fake.server.intercepting(throttled):
             self.assertEqual(d.list("/"), [])  # an HTTP 429 is waited out too
-        self.assertEqual(post.call_count, 2)
-        for response in (httpx.Response(200, text="<html></html>"), httpx.Response(302, headers={"Location": "https://www.febbox.com/"}),
-                         httpx.Response(200, json={"code": 1, "data": {"file_list": "x"}})):
-            with mock.patch.object(d._http, "post", return_value=response):
+        self.assertEqual(len(asked), 2)
+        for response in (Response(200, b"<html></html>", {"Content-Type": "text/plain; charset=utf-8"}),
+                         Response(302, b"", {"Location": "https://www.febbox.com/"}),
+                         json_response({"code": 1, "data": {"file_list": "x"}})):
+            with self.fake.server.intercepting(lambda request, response=response:
+                                               response if request.path == "/oauth" else None):
                 with self.assertRaises(BackendError):
                     d.list("/")
+
+    # -- answers that aren't what FebBox's should be
+
+    @staticmethod
+    def module(request) -> str | None:
+        """The module a call of /oauth names; None for another request."""
+        if request.path != "/oauth":
+            return None
+        return (multipart(request.body, request.header("Content-Type") or "").get("module") or [None])[0]
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        d = self.new_driver()
+        d.list("/")  # its token, before the answers slow down
+        fresh = self.new_driver()
+
+        def slowly():
+            yield b'{"code": 1, "data": '
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in ("/oauth", "/oauth/token") else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in (("list", lambda: d.list("/")), ("token", lambda: fresh.list("/"))):
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        d = self.new_driver()
+        d.list("/")
+        body = LongBody(b'{"code": 1, "msg": "success", "data": {"file_list": [], "has_more": 0}}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/oauth" else None
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_copies_have_no_deadline(self):
+        """FebBox copies a whole folder before it answers, which takes as long as it does: file_copy has no deadline
+        (http.fetch()'s ends None); the other calls http.CALL_SECONDS."""
+        self.fake.put(self.user, "/a.txt", b"a")
+        d = self.new_driver()
+        d.mkdir("/to")
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            d.copy("/a.txt", "/to")
+        call_module = lambda call: multipart(call.args[1].read(), call.args[1].headers["Content-Type"])["module"][0]
+        untimed = {call_module(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None}
+        timed = {call_module(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual(untimed, {"file_copy"})
+        self.assertIn("file_list", timed)
+        self.assertEqual(self.names(d, "/to"), ["a.txt"])
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the data of the nth page of a listing, each asked for with the page
+        number put in `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if self.module(request) != "file_list":
+                return None
+            asked.append(multipart(request.body, request.header("Content-Type"))["page"][0])
+            data = page(len(asked)) if len(asked) < 50 else {"file_list": [], "has_more": 0}
+            return json_response({"code": 1, "msg": "success", "data": data})
+        return answer
+
+    @staticmethod
+    def item(fid):
+        return {"fid": fid, "file_name": f"{fid}.txt", "is_dir": 0, "file_size": 1, "update_time": 1767225600}
+
+    def test_pages_of_nothing_new(self):
+        """A page of nothing new (FebBox ignoring the page number) ends a listing with an error: it was asked for
+        again max_pages (10,000) times."""
+        d = self.new_driver()
+        d.list("/")
+        asked = []
+        same = lambda n: {"file_list": [self.item(1), self.item(2)], "has_more": 1}
+        with self.fake.server.intercepting(self.pages(same, asked)), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["1", "2"])
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver(attrs={"max_pages": 3})
+        d.list("/")
+        asked = []
+        endless = lambda n: {"file_list": [self.item(n)], "has_more": 1}  # new ones on every page
+        with self.fake.server.intercepting(self.pages(endless, asked)), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["1", "2", "3"])
+
+    def test_answers_of_too_much(self):
+        """Values json reads but the driver can't use are not known, or an answer that can't be understood: they were
+        exceptions of other kinds (a 500 at the site). A size or fid of more digits than a 64-bit number has, an
+        answer nested too deeply for json, a token said to last a number of hundreds of digits (too large for a
+        float), a token that isn't ASCII (it goes in a header)."""
+        d = self.new_driver()
+        d.list("/")
+        huge = lambda request: (json_response({"code": 1, "msg": "success", "data": {"has_more": 0, "file_list": [
+            {**self.item(1), "file_size": "1" * 5000}, self.item("2" * 5000)]}}) if request.path == "/oauth" else None)
+        with self.fake.server.intercepting(huge):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("1.txt", None)])
+        deep = lambda request: Response(200, b"[" * 20000 + b"]" * 20000, JSON) if request.path == "/oauth" else None
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
+        own = self.fake.server.handle
+
+        def token(change):
+            def answer(request):
+                if request.path != "/oauth/token":
+                    return None
+                given = json.loads(own(request).body)
+                given["data"].update(change)
+                return json_response(given)
+            return answer
+
+        self.fake.put(self.user, "/a.txt", b"a")
+        with self.fake.server.intercepting(token({"expires_in": 10 ** 400})):
+            self.assertEqual(self.names(self.new_driver(), "/"), ["a.txt"])
+        with self.fake.server.intercepting(token({"access_token": "令牌"})), self.assertRaises(BackendError):
+            self.new_driver().list("/")
 
     # -- settings
 

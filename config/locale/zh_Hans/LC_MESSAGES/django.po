@@ -8169,11 +8169,9 @@ msgid ""
 "The answer from %(service)s couldn't be understood. Please try again later."
 msgstr "%(service)s 返回的数据看不懂，请稍后再试。"
 
-#: apps/storages/drivers/_cloud.py apps/storages/drivers/alipan_open.py
-#: apps/storages/drivers/cloudreve.py apps/storages/drivers/emby.py
-#: apps/storages/drivers/febbox.py apps/storages/drivers/kodbox.py
-#: apps/storages/drivers/misskey.py apps/storages/drivers/open123.py
-#: apps/storages/drivers/teldrive.py apps/storages/drivers/yandex.py
+#: apps/storages/drivers/_cloud.py apps/storages/drivers/cloudreve.py
+#: apps/storages/drivers/emby.py apps/storages/drivers/kodbox.py
+#: apps/storages/drivers/teldrive.py
 #, python-format
 msgid "The file list from %(service)s never ends. Please try again later."
 msgstr "%(service)s 的文件列表一直翻不完，请稍后再试。"
@@ -8846,10 +8844,6 @@ msgid ""
 "The file list from Baidu Netdisk couldn't be understood. Please try again "
 "later."
 msgstr "百度网盘返回的文件列表看不懂，请稍后再试。"
-
-#: apps/storages/drivers/baidu_netdisk.py
-msgid "The Baidu Netdisk file list never ends. Please try again later."
-msgstr "百度网盘的文件列表一直翻不完，请稍后再试。"
 
 #: apps/storages/drivers/baidu_netdisk.py
 msgid "Baidu Netdisk gave no download address for this file."
@@ -10023,10 +10017,6 @@ msgstr ""
 #: apps/storages/drivers/dropbox.py
 msgid "Names in Dropbox can't end with a space."
 msgstr "Dropbox 的名字结尾不能是空格。"
-
-#: apps/storages/drivers/dropbox.py
-msgid "Dropbox repeated a listing cursor. Please try again later."
-msgstr "Dropbox 的分页标记重复了，请稍后再试。"
 
 #: apps/storages/drivers/dropbox.py apps/storages/drivers/microsoft.py
 #, python-format

@@ -13,8 +13,9 @@ import time
 import unittest
 import urllib.parse
 import uuid
+from unittest import mock
 
-from apps.storages.drivers import baidu_netdisk
+from apps.storages.drivers import baidu_netdisk, http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -27,9 +28,11 @@ from apps.storages.drivers.base import (
 )
 from apps.storages.tests.contract import DriverContract
 from apps.storages.tests.fake_baidu import APP_FOLDER, APP_KEY, SECRET_KEY, FakeBaidu, KiB, MiB, Node
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 
 Driver = baidu_netdisk.BaiduNetdiskDriver
 REDIRECT = "https://files.example.com/storages/oauth/callback/"
+JSON = {"Content-Type": "application/json"}
 # Small slices for the tests (Baidu's are 4 MiB, at most 1024 of them): (largest file, largest slice) by vip_type.
 SMALL = {"slice_size": 64 * KiB, "max_slices": 8,
          "memberships": {0: (512 * KiB, 64 * KiB), 1: (2 * MiB, 256 * KiB), 2: (4 * MiB, 512 * KiB)}}
@@ -646,3 +649,122 @@ class BaiduTests(FakeMixin, unittest.TestCase):
             del self.fake.nodes[f"{APP_FOLDER}/g.bin"]
         with self.assertRaises(NotFound):
             read(driver, "/g.bin")
+
+    # -- answers that aren't what Baidu's should be
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        driver = self.new_driver()
+
+        def slowly():
+            yield b'{"errno": 0, "list": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in ("/rest/2.0/xpan/file", "/oauth/2.0/token") else None)
+        calls = {"list": lambda: driver.list("/"),
+                 "token": lambda: self.Driver.exchange_code(self.app(), code="c", redirect_uri=REDIRECT)}
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in calls.items():
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        driver = self.new_driver()
+        body = LongBody(b'{"errno": 0, "list": []}')
+        answer = lambda request: (Response(200, body, JSON, length=LONG)
+                                  if request.path == "/rest/2.0/xpan/file" else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """The slices take as long as their bytes do, create (making the file of them) and a copy as long as Baidu
+        works on them: these calls have no deadline (http.fetch()'s ends None); the others http.CALL_SECONDS."""
+        small_slices(self.fake)
+        driver = self.new_driver(driver_class=driver_class(self.fake, **SMALL))
+        data = os.urandom(2 * 64 * KiB + 5)
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            driver.write("/a.bin", io.BytesIO(data), len(data))
+            driver.mkdir("/to")
+            driver.copy("/a.bin", "/to")
+        untimed, timed = set(), set()
+        for call in fetch.call_args_list:
+            request = call.args[1]
+            what = request.url.params.get("method")
+            if what == "create":  # a folder's or a file's
+                what += " isdir=" + urllib.parse.parse_qs(request.content.decode())["isdir"][0]
+            elif what == "filemanager":
+                what += " " + request.url.params["opera"]
+            (untimed if call.kwargs.get("ends", 0) is None else timed).add(what)
+        self.assertEqual(untimed, {"upload", "create isdir=0", "filemanager copy"})
+        self.assertLessEqual({"list", "precreate", "locateupload", "create isdir=1"}, timed)
+        self.assertEqual(read(driver, "/to/a.bin"), data)
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) the entries of the nth list call, each asked for with the start put
+        in `asked`; after 50, none (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path != "/rest/2.0/xpan/file" or request.arg("method") != "list":
+                return None
+            asked.append(request.arg("start"))
+            return json_response({"errno": 0, "list": page(len(asked)) if len(asked) < 50 else []})
+        return answer
+
+    @staticmethod
+    def entry(fs_id):
+        return {"server_filename": f"f{fs_id}.txt", "fs_id": fs_id, "isdir": 0, "size": 1}
+
+    def test_pages_that_go_round(self):
+        """A full page of nothing new (Baidu ignoring start) ends a listing with an error: it was asked for again
+        max_pages (10,000) times."""
+        driver = self.new_driver(driver_class=driver_class(self.fake, page_size=2))
+        asked = []
+        with self.fake.server.intercepting(self.pages(lambda n: [self.entry(1), self.entry(2)], asked)), \
+                self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertEqual(asked, ["0", "2"])
+
+    def test_at_most_max_pages(self):
+        driver = self.new_driver(driver_class=driver_class(self.fake, page_size=2, max_pages=3))
+        asked = []
+        endless = self.pages(lambda n: [self.entry(2 * n), self.entry(2 * n + 1)], asked)  # new ones on every page
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            driver.list("/")
+        self.assertEqual(asked, ["0", "2", "4"])
+
+    def test_numbers_of_too_many_digits(self):
+        """int() refuses more than 4300 digits (ValueError, a 500 at the site): a size of more digits than a 64-bit
+        number has isn't known, an fs_id or errno of so many isn't one."""
+        driver = self.new_driver()
+        listing = lambda request: (json_response({"errno": 0, "list": [
+            {"server_filename": "a.bin", "fs_id": 1, "isdir": 0, "size": "1" * 5000},
+            {"server_filename": "b.bin", "fs_id": "1" * 5000, "isdir": 0, "size": 1}]})
+            if request.arg("method") == "list" else None)
+        with self.fake.server.intercepting(listing):
+            self.assertEqual([(entry.name, entry.size) for entry in driver.list("/")], [("a.bin", None)])
+        refused = lambda request: json_response({"errno": "9" * 5000}) if request.arg("method") == "list" else None
+        with self.fake.server.intercepting(refused), self.assertRaises(BackendError):
+            driver.list("/")
+
+    def test_json_nested_too_deeply(self):
+        """json gives up on it (RecursionError, a 500 at the site): an answer that can't be understood, also when it is
+        the body of a refused download (its first 64 KiB)."""
+        driver = self.new_driver()
+        driver.write("/d.bin", io.BytesIO(b"x" * 10), 10)
+        deep = b"[" * 32000 + b"]" * 32000
+        listing = lambda request: Response(200, deep, JSON) if request.arg("method") == "list" else None
+        with self.fake.server.intercepting(listing), self.assertRaises(BackendError):
+            driver.list("/")
+        refused = lambda request: Response(403, deep, JSON) if request.path.startswith("/file/") else None
+        with self.fake.server.intercepting(refused), self.assertRaises(BackendError):
+            read(driver, "/d.bin")

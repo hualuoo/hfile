@@ -12,10 +12,11 @@ https://doc.oplist.org/guide/drivers/febbox).
 Paths
     IdDriver: the account's root is folder 0, and a path is found by listing each folder from there. Listings are
     file_list, `page_size` (at most 500) entries a page, pages from 1 while has_more is 1 [docs]; an answer without
-    has_more (OpenList's driver doesn't read it) goes on while its pages are full. The root also lists the folders
-    the account subscribed to from others' shares (is_share 1) [docs]; they are left out: they are another
-    account's, listed with other parameters. The docs don't say how file_list answers for a folder that is gone, so a
-    cached folder id is trusted until it expires (folder_ttl).
+    has_more (OpenList's driver doesn't read it) goes on while its pages are full. At most `max_pages` pages: a page
+    of nothing new is an error (_cloud.Pages). The root also lists the folders the account subscribed to from
+    others' shares (is_share 1) [docs]; they are left out: they are another account's, listed with other parameters.
+    The docs don't say how file_list answers for a folder that is gone, so a cached folder id is trusted until it
+    expires (folder_ttl).
 
 Login
     The admin's own key: on the open platform's Secret Key page (https://www.febbox.com/open/clients) an account
@@ -34,7 +35,8 @@ Requests
     throttled one is tried again after 1, 2, 4... seconds for at most `throttle_wait` seconds. Fast callers may get a
     Cloudflare page [docs]: such a page (HTML), or an HTTP 403, is backed off the same way ("Back off on -429 or
     HTTP 403/challenge pages" [docs]), and is a BackendError when it doesn't go away; another answer that isn't JSON
-    is a BackendError at once.
+    is a BackendError at once. A call has http.CALL_SECONDS in all, its tries included, and its answer is read up to
+    http.ANSWER_BYTES (http.fetch()); file_copy has no deadline, as FebBox may copy a whole folder before it answers.
 
 Changes
     mkdir: create_dir with parent_id and name [docs] (the module's name [OpenList]: its page leaves it out); its answer
@@ -77,6 +79,8 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     RateLimiter,
     TokenCache,
     TTLCache,
@@ -153,7 +157,7 @@ class FebBoxDriver(IdDriver):
     # Endpoints and tuning; tests point them at a fake and make them small.
     api_root: ClassVar[str] = "https://api.febbox.com"
     page_size: ClassVar[int] = 500  # entries a listing page, file_list's most
-    max_pages: ClassVar[int] = 10_000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: 500,000 entries
     rate: ClassVar[float] = 1.5  # calls a second: three quarters of the 120 a minute FebBox allows an account
     queue_wait: ClassVar[float] = 10.0  # seconds a call may wait for its turn, else BackendError
     throttle_delay: ClassVar[float] = 1.0  # the first wait after a -429; it doubles
@@ -184,33 +188,37 @@ class FebBoxDriver(IdDriver):
         secret = str(self.config.get("client_secret") or "").strip()
         if not client_id or not secret:
             raise AuthError(gettext("Please fill in the client ID and client secret first."))
-        status, answer = self._exchange(self.api_root + "/oauth/token", None, data={
-            "grant_type": "client_credentials", "client_id": client_id, "client_secret": secret})
+        status, answer = self._exchange(self.api_root + "/oauth/token", None, ends=time.monotonic() + http.CALL_SECONDS,
+                                        data={"grant_type": "client_credentials", "client_id": client_id,
+                                              "client_secret": secret})
         code, data = as_int(answer.get("code")), answer.get("data")
         if code != OK:
             detail = _detail(code if code is not None else f"HTTP {status}", short(answer.get("msg") or ""))
             raise AuthError(gettext("FebBox refused the client ID or secret%(detail)s. Please check them on FebBox's "
                                     "\"Secret Key\" page (https://www.febbox.com/open/clients), which lists "
                                     "client_secret above client_id.") % {"detail": detail})
-        token = data.get("access_token") if isinstance(data, dict) else None
-        if not isinstance(token, str) or not token.strip() or not token.strip().isprintable():
+        token = data.get("access_token") if isinstance(data, dict) else None  # it goes in a header: printable ASCII
+        if not isinstance(token, str) or not token.strip() or not token.strip().isprintable() or not token.isascii():
             raise _unreadable()
         self.log.debug("got a new access token")
-        return token.strip(), float(as_int(data.get("expires_in")) or 3600)
+        # At most a day: a number of hundreds of digits is too large for float().
+        return token.strip(), float(min(as_int(data.get("expires_in")) or 3600, 24 * 3600))
 
     # -- requests
 
-    def _exchange(self, url: str, token: str | None, **body: Any) -> tuple[int, dict[str, Any]]:
+    def _exchange(self, url: str, token: str | None, *, ends: float | None, **body: Any) -> tuple[int, dict[str, Any]]:
         """One POST of `body` (httpx's data= or files=), paced, and tried again while FebBox says it's throttling or
         Cloudflare's page (or a 403) is in the way: the HTTP status and the answer, a JSON object. BackendError when
-        FebBox failed (5xx) or answered with something else (a Cloudflare page that didn't go away)."""
+        FebBox failed (5xx) or answered with something else (a Cloudflare page that didn't go away). `ends`:
+        http.fetch()'s deadline of all the tries."""
         deadline = time.monotonic() + self.throttle_wait
         delay = self.throttle_delay
         while True:
             self._pace.wait()
             headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
             try:
-                response = self._http.post(url, headers=headers, **body)
+                response = http.fetch(self._http, self._http.build_request("POST", url, headers=headers, **body),
+                                      service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from None
             status = response.status_code
@@ -239,13 +247,15 @@ class FebBoxDriver(IdDriver):
                 raise _unreadable()
             return status, answer
 
-    def _call(self, module: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+    def _call(self, module: str, fields: Mapping[str, Any], *, slow: bool = False) -> dict[str, Any]:
         """A call of the API: its answer when its code is 1, else the DriverError. When FebBox refuses the token
-        (-10001), another one is got and the call made once more."""
+        (-10001), another one is got and the call made once more. The call has http.CALL_SECONDS in all, that try
+        included, unless FebBox may work on it for long (`slow`)."""
+        ends = None if slow else time.monotonic() + http.CALL_SECONDS
         for attempt in range(2):
             token = self._tokens.get()
             form = {"module": module, **fields}  # as text fields of a multipart/form-data body, (None, value)
-            _status, answer = self._exchange(self.api_root + "/oauth", token,
+            _status, answer = self._exchange(self.api_root + "/oauth", token, ends=ends,
                                              files={name: (None, str(value)) for name, value in form.items()})
             code = as_int(answer.get("code"))
             if code == OK:
@@ -290,7 +300,9 @@ class FebBoxDriver(IdDriver):
 
     def _fetch(self, folder_id: str) -> list[Node]:
         nodes: dict[str, Node] = {}  # by id: an entry that moves between pages comes twice
-        for page in range(1, self.max_pages + 1):
+        pages = Pages(SERVICE, self.max_pages)
+        page = 1
+        while True:
             data = self._call("file_list", {"parent_id": folder_id, "page": str(page), "pagelimit": str(self.page_size),
                                             "order": "name_asc"}).get("data")
             items = data.get("file_list") if isinstance(data, dict) else None
@@ -305,7 +317,9 @@ class FebBoxDriver(IdDriver):
             more = as_int(data.get("has_more"))
             if not (more == 1 if more is not None else len(items) >= self.page_size):
                 return list(nodes.values())
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            page += 1
+            # The next page, unless a page of nothing new says FebBox ignores the page number (or there are too many).
+            pages.next_page(page, [item.get("fid") for item in items if isinstance(item, dict)])
 
     def _create_node(self, parent_id: str, name: str) -> Node:
         self._call("create_dir", {"parent_id": parent_id, "name": name})
@@ -325,7 +339,7 @@ class FebBoxDriver(IdDriver):
         self._call("file_move", {"fids[]": node.id, "to": target_id})
 
     def _copy_node(self, node: Node, target_id: str) -> Node | None:
-        self._call("file_copy", {"fids[]": node.id, "to": target_id})
+        self._call("file_copy", {"fids[]": node.id, "to": target_id}, slow=True)  # no deadline: a folder takes long
         return None  # the answer isn't documented: the folder is listed again
 
     def _read_node(self, node: Node, offset: int, length: int | None) -> ReadStream:

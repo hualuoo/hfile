@@ -13,13 +13,14 @@ import time
 import unittest
 import urllib.parse
 import uuid
+from unittest import mock
 
-from apps.storages.drivers import alipan_open
+from apps.storages.drivers import alipan_open, http
 from apps.storages.drivers.alipan_open import AlipanOpenDriver
 from apps.storages.drivers.base import AlreadyExists, AuthError, BackendError, DriverError, NotFound
 from apps.storages.tests.contract import DriverContract
 from apps.storages.tests.fake_alipan import CLIENT_ID, CLIENT_SECRET, MIN_PART, FakeAlipan
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 
 JSON = {"Content-Type": "application/json"}
 
@@ -409,6 +410,12 @@ class AlipanTests(FakeMixin, unittest.TestCase):
         self.assertIn("base_path", check({"base_path": "../x"}))
         self.assertIn("token_expires_at", check({"token_expires_at": -1}))
 
+    def test_a_token_that_cant_be_sent(self):
+        """The access token goes in a header, which httpx sends in ASCII only: one typed with a full-width letter made
+        every call fail (UnicodeEncodeError, a 500 at the site) instead of the form saying what is wrong."""
+        errors = AlipanOpenDriver.validate_config({"client_id": "a", "client_secret": "b", "access_token": "令牌ｔｏｋｅｎ"})
+        self.assertEqual(list(errors), ["access_token"])
+
     def test_a_long_error_isnt_read_whole(self):
         """The body of an error answer: its first 64 KiB, for the words in it (http.read_error()). It was read whole,
         however long."""
@@ -418,6 +425,121 @@ class AlipanTests(FakeMixin, unittest.TestCase):
         with self.fake.server.intercepting(answer), self.assertRaises(BackendError):
             self.new_driver(self.base).open("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    # -- answers that aren't what Alipan's should be
+
+    def test_a_retry_after_that_isnt_a_wait(self):
+        """x-retry-after (milliseconds) that is negative was slept (ValueError, a 500 at the site): one that isn't a
+        wait is taken as none given, a second, as 0 already was."""
+        d = self.new_driver(self.base)
+        self.addCleanup(setattr, self.fake, "retry_after_ms", self.fake.retry_after_ms)
+        waits = []
+        for given in (-1000, 0):
+            self.fake.retry_after_ms = given
+            self.fake.throttle = 1
+            with self.subTest(given=given), mock.patch.object(alipan_open.time, "sleep", side_effect=waits.append):
+                self.assertEqual(d.list("/"), [])
+        self.assertEqual(waits, [1.0, 1.0])
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        d = self.new_driver("/")
+        expired = self.new_driver("/", token_expires_at=1)
+
+        def slowly():
+            yield b'{"items": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in ("/adrive/v1.0/openFile/list", "/oauth/access_token") else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in (("list", lambda: d.list("/")), ("token", lambda: expired.list("/"))):
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        d = self.new_driver("/")
+        body = LongBody(b'{"items": [], "next_marker": ""}')
+        answer = lambda request: (Response(200, body, JSON, length=LONG)
+                                  if request.path == "/adrive/v1.0/openFile/list" else None)
+        with self.fake.server.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """A part takes as long as its bytes do, and complete (Alipan making the file of the parts) as long as Alipan
+        works on it: these calls have no deadline (http.fetch()'s ends None); the others http.CALL_SECONDS."""
+        d = self.new_driver(self.base)
+        data = os.urandom(3000)
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            d.write("/a.bin", io.BytesIO(data), len(data))
+
+        def what(call):
+            path = call.args[1].url.path
+            return "a part" if path.startswith("/oss/") else path.rpartition("/")[2]
+
+        untimed = {what(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None}
+        timed = {what(call) for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual(untimed, {"a part", "complete"})
+        self.assertLessEqual({"list", "create"}, timed)
+        self.assertEqual(read(d, "/a.bin"), data)
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the nth page of a listing, each asked for with the marker put in
+        `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path != "/adrive/v1.0/openFile/list":
+                return None
+            asked.append(request.json().get("marker"))
+            return json_response(page(len(asked)) if len(asked) < 50 else {"items": [], "next_marker": ""})
+        return answer
+
+    @staticmethod
+    def item(n):
+        return {"file_id": f"f{n}", "name": f"{n}.txt", "type": "file", "size": 1}
+
+    def test_pages_that_go_round(self):
+        """A next_marker given before, or a page of nothing new (Alipan ignoring the marker), ends a listing with an
+        error: it was asked for again max_pages (10,000) times, some 48 minutes at list_rate."""
+        d = self.new_driver("/")
+        for case, page in (("the same marker", lambda n: {"items": [self.item(n)], "next_marker": "same"}),
+                           ("the same page", lambda n: {"items": [self.item(1), self.item(2)], "next_marker": f"m{n}"})):
+            asked = []
+            with self.subTest(case):
+                with self.fake.server.intercepting(self.pages(page, asked)), self.assertRaises(BackendError):
+                    d.list("/")
+                self.assertEqual(len(asked), 2)
+
+    def test_at_most_max_pages(self):
+        d = self.new_driver("/", self.Driver_with(max_pages=3))
+        asked = []
+        endless = self.pages(lambda n: {"items": [self.item(n)], "next_marker": f"m{n}"}, asked)  # new ones
+        with self.fake.server.intercepting(endless), self.assertRaises(BackendError):
+            d.list("/")
+        self.assertEqual(asked, ["", "m1", "m2"])
+
+    def test_numbers_and_json_of_too_much(self):
+        """int() refuses more than 4300 digits and json a nesting too deep (ValueError, RecursionError: a 500 at the
+        site): a size of more digits than a 64-bit number has isn't known, a listing nested so deep can't be
+        understood."""
+        d = self.new_driver("/")
+        huge = lambda request: (json_response({"items": [{**self.item(1), "size": "1" * 5000}], "next_marker": ""})
+                                if request.path == "/adrive/v1.0/openFile/list" else None)
+        with self.fake.server.intercepting(huge):
+            self.assertEqual([(entry.name, entry.size) for entry in d.list("/")], [("1.txt", None)])
+        deep = lambda request: (Response(200, b"[" * 20000 + b"]" * 20000, JSON)
+                                if request.path == "/adrive/v1.0/openFile/list" else None)
+        with self.fake.server.intercepting(deep), self.assertRaises(BackendError):
+            d.list("/")
 
 
 if __name__ == "__main__":

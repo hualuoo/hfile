@@ -2,7 +2,8 @@
 
 Paths
     The storage root ("/") is the disk's folder `base_path`: "/a/b" is disk:/base/a/b. The API addresses
-    everything by path. Folders are listed `page_size` entries a call.
+    everything by path. Folders are listed `page_size` entries a call, at most `max_pages` calls (a page of
+    nothing new is an error: _cloud.Pages).
 
 Login
     The admin's own app on Yandex's OAuth service (https://oauth.yandex.com/client/new), with the Yandex
@@ -14,6 +15,11 @@ Login
     tokens/refresh-client), saved with it. Tokens are read and refreshed under token_lock, which the
     storage's instances share: they don't refresh with the same refresh token at once, and one that finds
     the tokens renewed by another uses them.
+
+Requests
+    A call is made again after a refused token (refreshed once) and a short throttle (429, 503). It has
+    http.CALL_SECONDS in all, its tries included, and its answer is read up to http.ANSWER_BYTES (http.fetch());
+    an upload's PUT has no deadline, as it takes as long as its bytes do.
 
 Changes
     mkdir: PUT /resources (one folder at a time, so the missing ones above are made first). move (and
@@ -53,7 +59,10 @@ from django.utils.translation import gettext, gettext_lazy
 
 from . import http, paths
 from ._cloud import (
+    MAX_PAGES,
+    Pages,
     as_int,
+    check_header,
     exact_body,
     json_or_none,
     origin,
@@ -127,6 +136,7 @@ class YandexDiskDriver(StorageDriver):
     auth_endpoint: ClassVar[str] = "https://oauth.yandex.com/authorize"
     token_endpoint: ClassVar[str] = "https://oauth.yandex.com/token"
     page_size: ClassVar[int] = 1000
+    max_pages: ClassVar[int] = MAX_PAGES  # of one listing: a million entries
     operation_wait: ClassVar[float] = 60.0
     poll_interval: ClassVar[float] = 0.5
     refusal_ttl: ClassVar[float] = 30.0  # seconds a refused refresh is remembered
@@ -149,6 +159,8 @@ class YandexDiskDriver(StorageDriver):
             paths.clean(config.get("base_path") or "/")
         except InvalidPath as error:
             errors["base_path"] = gettext("Invalid base path: %(message)s") % {"message": error.message}
+        if (message := check_header(str(config.get("access_token") or ""), gettext("Access token"))):  # in a header
+            errors["access_token"] = message
         expires = config.get("token_expires_at")
         if expires is not None and (type(expires) is not int or expires < 0):
             errors["token_expires_at"] = gettext("The access token expiry should be an integer of at least 0 (Unix seconds).")
@@ -192,10 +204,12 @@ class YandexDiskDriver(StorageDriver):
         data = {"client_id": client_id, "client_secret": secret, **fields}
         try:
             if client is not None:
-                response = client.post(cls.token_endpoint, data=data)
+                response = http.fetch(client, client.build_request("POST", cls.token_endpoint, data=data),
+                                      service=SERVICE)
             else:
                 with http.client() as own:
-                    response = own.post(cls.token_endpoint, data=data)
+                    response = http.fetch(own, own.build_request("POST", cls.token_endpoint, data=data),
+                                          service=SERVICE)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from error
         body = json_or_none(response)
@@ -253,13 +267,15 @@ class YandexDiskDriver(StorageDriver):
               ok: tuple[int, ...] = (200,)) -> httpx.Response:
         """A call with the token: `api` is a path below api_root, or an operation's link on the API's own origin
         (_wait checks that it is), asked with its own query (httpx drops it for any `params`, {} too). Sent again
-        after a refused token, refreshed once, and a short throttle."""
+        after a refused token, refreshed once, and a short throttle, all by one deadline (http.fetch())."""
         url = api if api.startswith(("https://", "http://")) else self.api_root + api
+        ends = time.monotonic() + http.CALL_SECONDS
         for attempt in range(3):
             token = self._access_token()
             try:
-                response = self._http.request(method, url, params=params,
-                                              headers={"Authorization": f"OAuth {token}", "Accept": "application/json"})
+                request = self._http.build_request(method, url, params=params, headers={
+                    "Authorization": f"OAuth {token}", "Accept": "application/json"})
+                response = http.fetch(self._http, request, service=SERVICE, ends=ends)
             except httpx.HTTPError as error:
                 raise transport_error(error, SERVICE) from error
             if response.status_code == 401 and attempt == 0:
@@ -341,8 +357,9 @@ class YandexDiskDriver(StorageDriver):
 
     def list(self, path: str) -> list[Entry]:
         entries: list[Entry] = []
+        pages = Pages(SERVICE, self.max_pages)
         offset = 0
-        for _ in range(10000):
+        while True:
             body = self._resource(path, limit=self.page_size, offset=offset,
                                   fields=",".join(["type", "_embedded.total", *(f"_embedded.items.{f}" for f in FIELDS.split(","))]))
             if body.get("type") != "dir":
@@ -356,7 +373,8 @@ class YandexDiskDriver(StorageDriver):
             offset += len(items)
             if not items or offset >= (as_int(embedded.get("total")) or 0):
                 return entries
-        raise BackendError(gettext("The file list from %(service)s never ends. Please try again later.") % {"service": SERVICE})
+            # The next page, unless a page of nothing new says Yandex ignores the offset (or there are too many).
+            pages.next_page(offset, [item.get("name") for item in items if isinstance(item, dict)])
 
     def stat(self, path: str) -> Entry:
         item = self._resource(path, fields=FIELDS)
@@ -432,9 +450,10 @@ class YandexDiskDriver(StorageDriver):
         href = body.get("href") if isinstance(body, dict) else None
         if not isinstance(href, str) or not href.startswith(("https://", "http://")):
             raise BackendError(gettext("%(service)s gave no upload address.") % {"service": SERVICE})
-        try:  # the link is its own permission: no token
-            response = self._http.put(href, content=exact_body(data, size),
-                                      headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"})
+        try:  # the link is its own permission: no token; no deadline either, the bytes take as long as they do
+            request = self._http.build_request("PUT", href, content=exact_body(data, size), headers={
+                "Content-Length": str(size), "Content-Type": "application/octet-stream"})
+            response = http.fetch(self._http, request, service=SERVICE, ends=None)
         except httpx.HTTPError as error:
             raise transport_error(error, SERVICE) from error
         if response.status_code not in (200, 201, 202):

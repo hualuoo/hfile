@@ -7,13 +7,14 @@ import itertools
 import json
 import os
 import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
 
 import httpx
 
-from apps.storages.drivers import dropbox
+from apps.storages.drivers import dropbox, http
 from apps.storages.drivers.base import (
     AlreadyExists,
     AuthError,
@@ -24,7 +25,7 @@ from apps.storages.drivers.base import (
     NotFound,
 )
 from apps.storages.tests.contract import DriverContract
-from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response
+from apps.storages.tests.fake_cloud_http import LONG, LongBody, Response, json_response
 from apps.storages.tests.fake_dropbox import TEAM_NS, FakeDropbox
 
 JSON = {"Content-Type": "application/json"}
@@ -634,6 +635,144 @@ class DropboxTests(_FakeMixin, unittest.TestCase):
         with self.fake.content.intercepting(answer), self.assertRaises(NotFound):
             self.read("/a.txt")
         self.assertLess(body.sent, LONG // 4)
+
+    # -- answers that aren't what Dropbox's should be
+
+    def test_a_slow_answer(self):
+        """A call has http.CALL_SECONDS in all, its tries included: httpx only limits each read, so an answer coming
+        slowly but steadily held the call (and the admin waiting on 测试连接) as long as it went on. The token's too."""
+        self.d.list("/")  # the access token and the account's root, before the answers slow down
+        fresh = against(self.fake)(config(self.fake, self.d.config["base_path"]))  # it has no access token yet
+        self.addCleanup(fresh.close)
+
+        def slowly():
+            yield b'{"entries": ['
+            for _ in range(100):
+                time.sleep(0.1)
+                yield b" "
+
+        answer = lambda request: (Response(200, slowly(), {**JSON, "Transfer-Encoding": "chunked"})
+                                  if request.path in ("/2/files/list_folder", "/oauth2/token") else None)
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "CALL_SECONDS", 0.5):
+            for name, call in (("list", lambda: self.d.list("/")), ("token", lambda: fresh.list("/"))):
+                with self.subTest(name):
+                    started = time.monotonic()
+                    with self.assertRaises(BackendError):
+                        call()
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_long_answer(self):
+        """At most http.ANSWER_BYTES of an answer are read: one without end was read into memory as long as it
+        went on."""
+        self.d.list("/")
+        body = LongBody(b'{"entries": [], "has_more": false}')
+        answer = lambda request: Response(200, body, JSON, length=LONG) if request.path == "/2/files/list_folder" else None
+        with self.fake.api.intercepting(answer), mock.patch.object(http, "ANSWER_BYTES", 1024 * 1024), \
+                self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertLess(body.sent, LONG // 4)
+
+    def test_uploads_have_no_deadline(self):
+        """An upload's bytes take as long as they do, finishing a session (Dropbox making the file of its pieces) and
+        a copy (Dropbox copying a whole folder before it answers) as long as Dropbox works on them: these calls have
+        no deadline (http.fetch()'s ends None); the others http.CALL_SECONDS."""
+        self.d.single_upload_limit = 4
+        with mock.patch.object(http, "fetch", wraps=http.fetch) as fetch:
+            self.put("/small.txt", b"abc")  # one /files/upload
+            self.put("/large.bin", b"x" * 10)  # an upload session
+            self.d.mkdir("/to")
+            self.d.copy("/small.txt", "/to")
+        untimed = {call.args[1].url.path for call in fetch.call_args_list if call.kwargs.get("ends", 0) is None}
+        timed = {call.args[1].url.path for call in fetch.call_args_list if call.kwargs.get("ends", 0) is not None}
+        self.assertEqual(untimed, {"/2/files/upload", "/2/files/upload_session/append_v2",
+                                   "/2/files/upload_session/finish", "/2/files/copy_v2"})
+        self.assertLessEqual({"/2/files/upload_session/start", "/2/files/create_folder_v2", "/2/files/get_metadata"},
+                             timed)
+        self.assertEqual(self.read("/to/small.txt"), b"abc")
+
+    @staticmethod
+    def entry(name):
+        return {".tag": "file", "name": name, "id": "id:" + name, "size": 1, "server_modified": "2026-01-02T03:04:05Z"}
+
+    def pages(self, page, asked):
+        """An answer for intercepting(): page(n) as the nth page of a listing, each asked for with the cursor put in
+        `asked`; after 50, a last one (a driver that went on would take ever so long)."""
+        def answer(request):
+            if request.path not in ("/2/files/list_folder", "/2/files/list_folder/continue"):
+                return None
+            asked.append(request.json().get("cursor"))
+            return json_response(page(len(asked)) if len(asked) < 50 else {"entries": [], "has_more": False})
+        return answer
+
+    def test_pages_of_nothing_new(self):
+        """A page of nothing new (Dropbox ignoring the cursor, which it gives anew) ends a listing with an error, as a
+        cursor given before did: it went on as long as Dropbox did."""
+        self.d.list("/")
+        asked = []
+        same = lambda n: {"entries": [self.entry("a.txt"), self.entry("b.txt")], "cursor": f"c{n}", "has_more": True}
+        with self.fake.api.intercepting(self.pages(same, asked)), self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertEqual(asked, [None, "c1"])
+
+    def test_at_most_max_pages(self):
+        self.d.list("/")
+        self.d.max_pages = 3
+        asked = []
+        endless = lambda n: {"entries": [self.entry(f"{n}.txt")], "cursor": f"c{n}", "has_more": True}
+        with self.fake.api.intercepting(self.pages(endless, asked)), self.assertRaises(BackendError):
+            self.d.list("/")
+        self.assertEqual(asked, [None, "c1", "c2"])
+
+    def test_answers_of_the_wrong_kind(self):
+        """Values json reads but the driver can't use are an answer that can't be understood, or not known: they were
+        exceptions of other kinds (a 500 at the site). Entries or matches that aren't a list, a size of more digits
+        than a 64-bit number has, the metadata of a download in a header nested too deeply for json, a token said to
+        last a number of hundreds of digits (too large for a float)."""
+        self.put("/a.txt", b"abc")
+        for route, answer in (("/2/files/list_folder", {"entries": 5, "has_more": False}),
+                              ("/2/files/search_v2", {"matches": True, "has_more": False})):
+            odd = lambda request, route=route, answer=answer: json_response(answer) if request.path == route else None
+            with self.subTest(route), self.fake.api.intercepting(odd), self.assertRaises(BackendError):
+                self.d.list("/") if route.endswith("list_folder") else self.d.search("/", "a", 10)
+        huge = lambda request: (json_response({"entries": [{**self.entry("a.bin"), "size": "1" * 5000}], "has_more": False})
+                                if request.path == "/2/files/list_folder" else None)
+        with self.fake.api.intercepting(huge):
+            self.assertEqual([(entry.name, entry.size) for entry in self.d.list("/")], [("a.bin", None)])
+        nested = lambda request: (Response(200, b"abc", {"Dropbox-API-Result": "[" * 20000 + "]" * 20000})
+                                  if request.path == "/2/files/download" else None)
+        with self.fake.content.intercepting(nested):
+            self.assertEqual(self.read("/a.txt"), b"abc")
+        own = self.fake.api.handle
+        forever = lambda request: (json_response({**json.loads(own(request).body), "expires_in": 10 ** 400})
+                                   if request.path == "/oauth2/token" else None)
+        fresh = against(self.fake)(config(self.fake, self.d.config["base_path"]))
+        self.addCleanup(fresh.close)
+        with self.fake.api.intercepting(forever):
+            self.assertEqual([entry.name for entry in fresh.list("/")], ["a.txt"])
+
+    def test_invalid_root_from_get_current_account(self):
+        """get_current_account sends no Dropbox-API-Path-Root, so invalid_root from it (a proxy's, or the API's
+        mistake) is an error of that call. It was taken for a changed root, under the lock that _path_root() holds
+        while it asks, which the same thread then waited for without end: that call hung, and every call of the
+        storage after it."""
+        driver = against(self.fake)(config(self.fake, self.d.config["base_path"]))  # it hasn't asked for the root
+        self.addCleanup(driver.close)
+        self.addCleanup(setattr, self.fake, "fail_next", [])
+        self.fake.fail_next = [(422, ("invalid_root",), None, "/2/users/get_current_account")]
+        outcome = []
+
+        def call():
+            try:
+                outcome.append(driver.list("/"))
+            except Exception as error:  # noqa: BLE001 - what it is, is the point
+                outcome.append(error)
+
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome[0], BackendError)
+        self.assertEqual(driver.list("/"), [])  # the root asked for again
 
 
 class TeamSpaceTests(_FakeMixin, unittest.TestCase):
